@@ -41,8 +41,8 @@ MAX_TOTAL_ENTRIES_PER_JOB = 450000
 MIN_ENTRIES_PER_LOG = 60000
 INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 150
-MAX_UNMATCHED_HTML_PER_JOB = 80   # 指定外のHTML調査上限（無料枠枯渇防止）
-JOB_SOFT_TIMEOUT_SEC = 660        # 11分経過で安全に切り上げてGASへ保存
+MAX_UNMATCHED_HTML_PER_JOB = 120  # 指定外のHTML調査上限（.jp優先で120件）
+JOB_SOFT_TIMEOUT_SEC = 660
 DOMAIN_AGE_LIMIT_DAYS = 183
 
 OPERATOR_START_OFFSET = {
@@ -543,14 +543,14 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 4. **その他対象外**: 海外企業、上場大企業、官公庁・自治体、ECモール内ページ。
 
 【通過させる対象（is_japan_business: true）】
-- 上記の除外対象に当てはまらない、日本国内の一般事業用Webサイト（建設・不動産、医療・福祉、美容・サロン、飲食・宿泊、小売・EC、士業・コンサル、製造、教育、運輸、各種サービス業の中小企業・店舗・クリニック・事務所など）。
+- 上記の除外対象に当てはまらない、日本国内の一般事業用Webサイト（建設・不動産、医療・福祉、美容・サロン、飲食・宿泊、小売・EC、士業・コンサル、製造、教育、運輸、各種サービス業の中小企業・店舗・クリニック・事務所・新規LPなど）。住所がまだ未記載の公開直後サイトも、会社名・屋号・店舗名があれば true にする。
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
 - is_japan_business: 上記基準を満たす日本国内の一般事業用サイトなら true、除外対象に該当する場合は false。
 - is_newly_launched: 「明らかな既存サイト」でなければ true。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に掲載されている場合のみ false** とする。
-- company_name: 日本の会社名・屋号・店舗名・医院名（不明なら ""）
-- prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。日本国外や不明なら ""）
+- company_name: 日本の会社名・屋号・店舗名・医院名・ブランド名（不明なら ""）
+- prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。不明なら ""）
 - address: 都道府県以降の日本の住所（不明なら ""）
 - phone: 日本の代表・問い合わせ電話番号（0から始まるハイフンあり形式、FAX除外。不明なら ""）
 - major_industry: 大業種（以下から最も近いものを1つ選択: "建設・不動産", "医療・福祉", "美容・ヘルスケア", "飲食・宿泊", "小売・EC", "IT・Web・通信", "士業・コンサルティング", "製造・メーカー", "教育・スクール", "運輸・物流", "サービス・その他"。不明なら ""）
@@ -578,12 +578,13 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
             return res_json if isinstance(res_json, list) else []
         except Exception as e:
             err_str = str(e)
+            short_err = err_str.splitlines()[0][:140]
             if "404" in err_str or "RESOURCE_EXHAUSTED" in err_str or "PerDay" in err_str:
                 model_idx += 1
                 wait_sec = 2
             else:
                 wait_sec = 10
-            print(f"[{TARGET_OPERATOR}] Gemini APIモデル切替/リトライ ({attempt + 1}, model={model_name}, {wait_sec}s)")
+            print(f"[{TARGET_OPERATOR}] Gemini切替/リトライ ({attempt + 1}, model={model_name}): {short_err}")
             await asyncio.sleep(wait_sec)
             if model_idx >= len(candidate_models):
                 break
@@ -656,7 +657,8 @@ async def main():
         print(f"[{TARGET_OPERATOR}] フィルタ通過・DNS照会対象ドメイン数: {len(candidate_domains)}")
 
         matched_targets = []
-        unmatched_targets = []
+        unmatched_jp_pool = []
+        unmatched_other_pool = []
         new_pending = []
         resolved_pending = []
 
@@ -674,15 +676,21 @@ async def main():
                         "label": target_prefix_map[prefix],
                         "is_matched_ip": True
                     })
-                elif len(unmatched_targets) < MAX_UNMATCHED_HTML_PER_JOB:
-                    unmatched_targets.append({
+                else:
+                    entry_obj = {
                         "domain": domain,
                         "ip": resolved_ip,
                         "label": "指定外",
                         "is_matched_ip": False
-                    })
+                    }
+                    if domain.endswith(".jp"):
+                        unmatched_jp_pool.append(entry_obj)
+                    else:
+                        unmatched_other_pool.append(entry_obj)
 
-        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 / 新規保留: {len(new_pending)} 件")
+        # 指定外は .jp ドメインを最優先で枠に入れ、残りに .com 等を詰める
+        unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:MAX_UNMATCHED_HTML_PER_JOB]
+        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 (うち.jp: {len(unmatched_jp_pool)} 件) / 新規保留: {len(new_pending)} 件")
 
         all_targets = matched_targets + unmatched_targets
         html_sem = asyncio.Semaphore(50)
@@ -723,8 +731,10 @@ async def main():
                 detail_ind = str(ai_res.get("industry_detail", "")).strip()
                 phone = str(ai_res.get("phone", "")).strip()
 
-                if not company_name or not pref or pref not in VALID_JP_PREFECTURES:
+                if not company_name:
                     continue
+                if pref and pref not in VALID_JP_PREFECTURES:
+                    pref = ""
                 if major_ind == "IT・Web・通信" or COMPETITOR_DETAIL_PATTERN.search(detail_ind):
                     continue
 
