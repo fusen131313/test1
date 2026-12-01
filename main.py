@@ -1,6 +1,7 @@
 import os
 import sys
 import re
+import time
 import json
 import socket
 import base64
@@ -36,11 +37,13 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-MAX_TOTAL_ENTRIES_PER_JOB = 600000
-MIN_ENTRIES_PER_LOG = 80000
-INITIAL_LOOKBACK_ENTRIES = 120000
+MAX_TOTAL_ENTRIES_PER_JOB = 450000
+MIN_ENTRIES_PER_LOG = 60000
+INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 150
-DOMAIN_AGE_LIMIT_DAYS = 183  # 半年（約183日）
+MAX_UNMATCHED_HTML_PER_JOB = 250  # 指定外のHTML調査上限（15分タイムアウト防止）
+JOB_SOFT_TIMEOUT_SEC = 660        # 11分経過で安全に切り上げてGASへ保存
+DOMAIN_AGE_LIMIT_DAYS = 183
 
 OPERATOR_START_OFFSET = {
     "google": 0,
@@ -71,7 +74,6 @@ EXCLUDED_TLDS = {
     "rest", "monster", "xyz", "club"
 }
 
-# 無料ブログ・大手ECモール・レンタルサーバー初期ドメインのみ除外（制作会社の独自サブドメインは通過）
 EXCLUDED_PLATFORM_PATTERN = re.compile(
     r"(^|\.)("
     r"ameblo\.jp|amebaownd\.com|hatenablog\.com|hatenadiary\.jp|livedoor\.jp|fc2\.com|seesaa\.net|jugem\.jp|"
@@ -84,10 +86,21 @@ EXCLUDED_PLATFORM_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# 明らかにWebサイトではない通信・管理用ホスト名のみ除外
 EXCLUDED_SUBDOMAIN_PREFIX = re.compile(
     r"^(mail|webmail|smtp|pop|pop3|imap|mx|mx1|mx2|ns|ns1|ns2|dns|ftp|sftp|vpn|remote|rdp|"
     r"autodiscover|cpanel|whm|plesk|webdisk|api|cdn|static|assets|img|images|media|status)\.",
+    re.IGNORECASE
+)
+
+# デモ・モック用ドメイン名パターン
+DEMO_DOMAIN_PATTERN = re.compile(r"(^|[\-\.])(demo|mock|sample|staging|stg|sandbox)([\-\.]|$)", re.IGNORECASE)
+
+# 同業他社（Web制作・SNS運用・アプリ開発・SEO等）の業種詳細除外ワード
+COMPETITOR_DETAIL_PATTERN = re.compile(
+    r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
+    r"SNS運用|SNSマーケティング|SEO対策|Webマーケティング|インターネット広告|デジタルマーケティング|"
+    r"システム開発|アプリ開発|ソフトウェア開発|SaaS|クラウドサービス|Webメディア|情報メディア|ポータルサイト|"
+    r"個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック|準備中)",
     re.IGNORECASE
 )
 
@@ -146,8 +159,9 @@ def normalize_domain(domain: str) -> str:
 def is_valid_business_domain(domain: str) -> bool:
     if EXCLUDED_PLATFORM_PATTERN.search(domain):
         return False
-
     if EXCLUDED_SUBDOMAIN_PREFIX.search(domain):
+        return False
+    if DEMO_DOMAIN_PATTERN.search(domain):
         return False
 
     parts = domain.split(".")
@@ -175,7 +189,6 @@ def is_valid_jp_phone(phone_str: str) -> bool:
 
 async def check_domain_rdap_status(session: aiohttp.ClientSession, domain: str, cutoff_dt: datetime.datetime, rdap_sem: asyncio.Semaphore) -> tuple[bool, str]:
     parts = domain.split(".")
-    # サブドメインの場合は親ドメインでRDAPを確認
     if parts[-1] == "jp":
         return True, "WHOIS作成日: 不明(.jp)"
     root_domain = ".".join(parts[-2:]) if len(parts) >= 2 else domain
@@ -183,7 +196,7 @@ async def check_domain_rdap_status(session: aiohttp.ClientSession, domain: str, 
     async with rdap_sem:
         await asyncio.sleep(0.35)
         try:
-            async with session.get(f"https://rdap.org/domain/{root_domain}", timeout=5, allow_redirects=True) as resp:
+            async with session.get(f"https://rdap.org/domain/{root_domain}", timeout=4, allow_redirects=True) as resp:
                 if resp.status != 200:
                     return True, "WHOIS作成日: 不明"
                 data = await resp.json()
@@ -194,7 +207,6 @@ async def check_domain_rdap_status(session: aiohttp.ClientSession, domain: str, 
                         if reg_dt.tzinfo is None:
                             reg_dt = reg_dt.replace(tzinfo=datetime.timezone.utc)
                         date_only = reg_dt.strftime("%Y-%m-%d")
-                        # サブドメイン（制作会社のテストドメイン等）は親が古くても通過させる
                         if len(parts) == 2 and reg_dt < cutoff_dt:
                             return False, f"WHOIS作成日: {date_only} (半年超)"
                         return True, f"WHOIS作成日: {date_only}"
@@ -292,7 +304,7 @@ async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, bas
 
         for attempt in range(3):
             try:
-                async with session.get(url, timeout=15) as resp:
+                async with session.get(url, timeout=12) as resp:
                     if resp.status == 200:
                         data = await resp.json()
                         entries = data.get("entries", [])
@@ -321,7 +333,7 @@ async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, bas
 
 async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str, str], list[str]]:
     loop = asyncio.get_running_loop()
-    resolver = aiodns.DNSResolver(nameservers=["8.8.8.8", "1.1.1.1"], timeout=2.0, loop=loop)
+    resolver = aiodns.DNSResolver(nameservers=["8.8.8.8", "1.1.1.1"], timeout=1.8, loop=loop)
     dns_fn = getattr(resolver, "query_dns", resolver.query)
     sem = asyncio.Semaphore(DNS_CONCURRENCY)
     ip_map = {}
@@ -344,7 +356,7 @@ async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str
                     pass
                 try:
                     infos = await asyncio.wait_for(
-                        loop.getaddrinfo(host, None, family=socket.AF_INET), timeout=2.0
+                        loop.getaddrinfo(host, None, family=socket.AF_INET), timeout=1.8
                     )
                     if infos:
                         ip_map[domain] = infos[0][4][0]
@@ -409,7 +421,7 @@ async def fetch_site_full_text(session: aiohttp.ClientSession, domain: str) -> s
     }
     base_url = f"https://{domain}"
     try:
-        async with session.get(base_url, headers=headers, timeout=10, allow_redirects=True, ssl=False) as resp:
+        async with session.get(base_url, headers=headers, timeout=6, allow_redirects=True, ssl=False) as resp:
             if resp.status < 200 or resp.status >= 300:
                 return ""
             final_url = str(resp.url)
@@ -431,7 +443,7 @@ async def fetch_site_full_text(session: aiohttp.ClientSession, domain: str) -> s
             redirect_target = urljoin(final_url, m.group(1).strip())
             if redirect_target.startswith("https://"):
                 try:
-                    async with session.get(redirect_target, headers=headers, timeout=8, allow_redirects=True, ssl=False) as r_resp:
+                    async with session.get(redirect_target, headers=headers, timeout=5, allow_redirects=True, ssl=False) as r_resp:
                         if 200 <= r_resp.status < 300 and str(r_resp.url).startswith("https://"):
                             final_url = str(r_resp.url)
                             raw_bytes = await r_resp.read()
@@ -447,22 +459,20 @@ async def fetch_site_full_text(session: aiohttp.ClientSession, domain: str) -> s
 
     final_netloc = urlparse(final_url).netloc
     seen_urls = {final_url, final_url.rstrip("/")}
-
     level2_urls = collect_priority_links(soup, final_url, final_netloc, seen_urls)[:3]
 
     def extract_head_and_footer(s_obj: BeautifulSoup) -> str:
         for tag in s_obj(["script", "style", "noscript", "svg"]):
             tag.decompose()
         full_str = re.sub(r"\s+", " ", s_obj.get_text(separator=" ", strip=True))
-        if len(full_str) <= 3000:
+        if len(full_str) <= 2800:
             return full_str
-        return f"{full_str[:1900]} ... {full_str[-1100:]}"
+        return f"{full_str[:1800]} ... {full_str[-1000:]}"
 
     tel_numbers = extract_tel_candidates(soup, soup.get_text(" ", strip=True))
     top_text = extract_head_and_footer(soup)
-    # 公開直後のLPや画像中心サイトも拾えるよう30文字に緩和
     kana_count = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", top_text))
-    if kana_count < 30:
+    if kana_count < 35:
         return ""
 
     combined_text = f"【トップページ】\n{top_text}"
@@ -470,52 +480,52 @@ async def fetch_site_full_text(session: aiohttp.ClientSession, domain: str) -> s
 
     for sub_url in level2_urls:
         try:
-            async with session.get(sub_url, headers=headers, timeout=7, ssl=False) as sub_resp:
+            async with session.get(sub_url, headers=headers, timeout=5, ssl=False) as sub_resp:
                 if sub_resp.status == 200:
                     sub_bytes = await sub_resp.read()
                     sub_soup = BeautifulSoup(sub_bytes, "html.parser")
                     tel_numbers.update(extract_tel_candidates(sub_soup, sub_soup.get_text(" ", strip=True)))
                     level3_candidates.extend(collect_priority_links(sub_soup, sub_url, final_netloc, seen_urls))
-                    combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1500]}"
+                    combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1400]}"
         except Exception:
             pass
 
     has_cap_or_emp = ("資本金" in combined_text) or ("従業員" in combined_text)
     if level3_candidates and (not tel_numbers or not has_cap_or_emp):
-        for l3_url in level3_candidates[:3]:
+        for l3_url in level3_candidates[:2]:
             try:
-                async with session.get(l3_url, headers=headers, timeout=6, ssl=False) as l3_resp:
+                async with session.get(l3_url, headers=headers, timeout=5, ssl=False) as l3_resp:
                     if l3_resp.status == 200:
                         l3_bytes = await l3_resp.read()
                         l3_soup = BeautifulSoup(l3_bytes, "html.parser")
                         tel_numbers.update(extract_tel_candidates(l3_soup, l3_soup.get_text(" ", strip=True)))
-                        combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:1300]}"
+                        combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:1200]}"
             except Exception:
                 pass
 
     if not tel_numbers:
         base_root = f"{urlparse(final_url).scheme}://{final_netloc}"
-        for fallback_path in ("/company", "/about", "/contact", "/law", "/corporate", "/company/", "/contact/"):
+        for fallback_path in ("/company", "/about", "/contact", "/law", "/corporate"):
             cand_url = f"{base_root}{fallback_path}"
             if cand_url in seen_urls:
                 continue
             seen_urls.add(cand_url)
             try:
-                async with session.get(cand_url, headers=headers, timeout=5, ssl=False) as fb_resp:
+                async with session.get(cand_url, headers=headers, timeout=4, ssl=False) as fb_resp:
                     if fb_resp.status == 200:
                         fb_bytes = await fb_resp.read()
                         fb_soup = BeautifulSoup(fb_bytes, "html.parser")
                         found = extract_tel_candidates(fb_soup, fb_soup.get_text(" ", strip=True))
                         if found:
                             tel_numbers.update(found)
-                            combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:1100]}"
+                            combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:1000]}"
                             break
             except Exception:
                 pass
 
     if tel_numbers:
         combined_text += f"\n【検出電話番号候補】: {', '.join(sorted(tel_numbers))}"
-    return combined_text[:6800]
+    return combined_text[:6200]
 
 async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> list[dict]:
     sites_block = ""
@@ -523,23 +533,28 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
         sites_block += f"\n--- サイトID: {idx} | ドメイン: {item['domain']} ---\n{item['text']}\n"
 
     prompt = f"""
-あなたは日本のWebサイト調査アナリストです。本日は {today_str} です。
-以下の複数サイト（サイトID: 0〜{len(site_items)-1}）をそれぞれ分析し、指定のJSON配列スキーマで回答してください。
+あなたは日本のBtoBテレアポ用リスト精査アナリストです。本日は {today_str} です。
+以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
 
-【重要方針：取りこぼし防止・目視確認優先】
-- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「公開直後・準備中・テスト公開中の事業サイト」は落とさず `true` にして通過させてください。
-- 明確な除外対象（海外サイト・個人ブログ・ポータル・大企業・官公庁・数年前の古い記事が大量にある既存サイト）だけを `false` にしてください。
+【最優先の除外ルール（以下は必ず is_japan_business: false にする）】
+1. **同業他社（Web制作・ITマーケティング系）**: ホームページ制作、Webデザイン、システム開発、アプリ開発、SNS運用代行、Webマーケティング、SEO対策、インターネット広告代理店、SaaS・Webサービス運営。
+2. **個人・非事業・メディア系**: 個人運営サイト、ポートフォリオ・作品紹介、個人ブログ、Webメディア・ニュースサイト、ポータルサイト、アプリのUIモック・デモ・テストページ。
+3. **実態なし・準備中**: 「ウェブサイト制作・準備中」「Coming Soon」「メンテナンス中」など事業実態が書かれていないサイト。
+4. **その他対象外**: 海外企業、上場大企業、官公庁・自治体、ECモール内ページ。
+
+【通過させる対象（is_japan_business: true）】
+- 上記の除外対象に当てはまらない、日本国内の一般事業用Webサイト（建設・不動産、医療・福祉、美容・サロン、飲食・宿泊、小売・EC、士業・コンサル、製造、教育、運輸、各種サービス業の中小企業・店舗・クリニック・事務所など）。
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
-- is_japan_business: 日本国内に拠点がある事業用Webサイト（中小企業・店舗・クリニック・士業・個人事業主・新規LP・テスト公開サイトなど）なら true。日本国外の海外企業・個人ブログ・アフィリエイト・ポータル・上場大企業・官公庁・ECモール内ページは false。
-- is_newly_launched: 「明らかな既存サイト」でなければ原則 true にすること。ブログやお知らせ機能がない新規サイト、年号記載がないサイト、判断に迷うサイトもすべて true にする。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に掲載されている場合のみ false** とする。
+- is_japan_business: 上記基準を満たす日本国内の一般事業用サイトなら true、除外対象に該当する場合は false。
+- is_newly_launched: 「明らかな既存サイト」でなければ true。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に掲載されている場合のみ false** とする。
 - company_name: 日本の会社名・屋号・店舗名・医院名（不明なら ""）
 - prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。日本国外や不明なら ""）
 - address: 都道府県以降の日本の住所（不明なら ""）
-- phone: 日本の代表・問い合わせ電話番号（0から始まるハイフンあり形式、FAX除外。画像バナー等で本文から読み取れない場合は ""）
+- phone: 日本の代表・問い合わせ電話番号（0から始まるハイフンあり形式、FAX除外。不明なら ""）
 - major_industry: 大業種（以下から最も近いものを1つ選択: "建設・不動産", "医療・福祉", "美容・ヘルスケア", "飲食・宿泊", "小売・EC", "IT・Web・通信", "士業・コンサルティング", "製造・メーカー", "教育・スクール", "運輸・物流", "サービス・その他"。不明なら ""）
-- industry_detail: 具体的な業種詳細（例: "内装リフォーム業", "歯科クリニック", "美容室・ヘアサロン", "税理士事務所", "居酒屋・ダイニングバー" など簡潔に記載。不明なら ""）
+- industry_detail: 具体的な業種詳細（例: "内装リフォーム業", "歯科クリニック", "美容室・ヘアサロン", "税理士事務所" など簡潔に記載。不明なら ""）
 - capital: 資本金（会社概要等に記載があれば "1,000万円" のように記載。記載がなければ ""）
 - employees: 従業員数（会社概要等に記載があれば "15名" のように記載。記載がなければ ""）
 
@@ -547,7 +562,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 {sites_block}
 """
     model_idx = 0
-    for attempt in range(5):
+    for attempt in range(4):
         model_name = candidate_models[min(model_idx, len(candidate_models) - 1)]
         try:
             response = await asyncio.to_thread(
@@ -567,12 +582,13 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
                 model_idx += 1
                 wait_sec = 2
             else:
-                wait_sec = 15 * (attempt + 1)
-            print(f"[{TARGET_OPERATOR}] Gemini APIリトライ ({attempt + 1}/5, model={model_name}, {wait_sec}s): {e}")
+                wait_sec = 10 * (attempt + 1)
+            print(f"[{TARGET_OPERATOR}] Gemini APIリトライ ({attempt + 1}/4, model={model_name}, {wait_sec}s): {e}")
             await asyncio.sleep(wait_sec)
     return []
 
 async def main():
+    job_start_ts = time.monotonic()
     offset = OPERATOR_START_OFFSET.get(TARGET_OPERATOR, 0)
     if offset > 0:
         await asyncio.sleep(offset)
@@ -656,7 +672,7 @@ async def main():
                         "label": target_prefix_map[prefix],
                         "is_matched_ip": True
                     })
-                else:
+                elif len(unmatched_targets) < MAX_UNMATCHED_HTML_PER_JOB:
                     unmatched_targets.append({
                         "domain": domain,
                         "ip": resolved_ip,
@@ -666,9 +682,8 @@ async def main():
 
         print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 / 新規保留: {len(new_pending)} 件")
 
-        # 実績IP一致を先頭にして最優先処理しつつ、指定外も全件HTMLチェックへ回す
         all_targets = matched_targets + unmatched_targets
-        html_sem = asyncio.Semaphore(35)
+        html_sem = asyncio.Semaphore(50)
         rdap_sem = asyncio.Semaphore(3)
         valid_sites = []
 
@@ -684,8 +699,13 @@ async def main():
         new_rows = []
         unmatched_rows = []
 
-        for i in range(0, len(valid_sites), 5):
-            batch = valid_sites[i:i + 5]
+        # 10件ずつバッチ処理してAPI往復回数を半減
+        for i in range(0, len(valid_sites), 10):
+            if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC:
+                print(f"[{TARGET_OPERATOR}] セーフティタイマー到達のため安全に切り上げてGASへ保存します。")
+                break
+
+            batch = valid_sites[i:i + 10]
             ai_results = await analyze_batch_with_gemini(batch, today_jst, candidate_models)
             res_map = {r.get("id"): r for r in ai_results if isinstance(r, dict)}
 
@@ -696,15 +716,22 @@ async def main():
                 if ai_res.get("is_japan_business") is not True or ai_res.get("is_newly_launched") is not True:
                     continue
 
+                company_name = str(ai_res.get("company_name", "")).strip()
+                pref = str(ai_res.get("prefecture", "")).strip()
+                major_ind = str(ai_res.get("major_industry", "")).strip()
+                detail_ind = str(ai_res.get("industry_detail", "")).strip()
+                phone = str(ai_res.get("phone", "")).strip()
+
+                # 会社名・都道府県が空欄のノイズや同業他社をプログラム側でも確実にブロック
+                if not company_name or not pref or pref not in VALID_JP_PREFECTURES:
+                    continue
+                if major_ind == "IT・Web・通信" or COMPETITOR_DETAIL_PATTERN.search(detail_ind):
+                    continue
+
                 is_fresh, _ = await check_domain_rdap_status(session, item["domain"], rdap_cutoff_dt, rdap_sem)
                 if not is_fresh:
                     continue
 
-                pref = str(ai_res.get("prefecture", "")).strip()
-                phone = str(ai_res.get("phone", "")).strip()
-
-                if pref and pref not in VALID_JP_PREFECTURES:
-                    continue
                 if phone and not is_valid_jp_phone(phone):
                     phone = ""
 
@@ -712,12 +739,12 @@ async def main():
                     item["domain"],
                     f"{item['ip']} ({item['label']})",
                     today_jst,
-                    ai_res.get("company_name", ""),
+                    company_name,
                     pref,
                     ai_res.get("address", ""),
                     phone,
-                    ai_res.get("major_industry", ""),
-                    ai_res.get("industry_detail", ""),
+                    major_ind,
+                    detail_ind,
                     ai_res.get("capital", ""),
                     ai_res.get("employees", ""),
                     False,
@@ -729,8 +756,8 @@ async def main():
                 else:
                     unmatched_rows.append(row_data)
 
-            if i + 5 < len(valid_sites):
-                await asyncio.sleep(2.5)
+            if i + 10 < len(valid_sites):
+                await asyncio.sleep(2.0)
 
         payload = {
             "log_updates": log_updates,
