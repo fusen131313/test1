@@ -41,7 +41,7 @@ MAX_TOTAL_ENTRIES_PER_JOB = 450000
 MIN_ENTRIES_PER_LOG = 60000
 INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 150
-MAX_UNMATCHED_HTML_PER_JOB = 250  # 指定外のHTML調査上限（15分タイムアウト防止）
+MAX_UNMATCHED_HTML_PER_JOB = 80   # 指定外のHTML調査上限（無料枠枯渇防止）
 JOB_SOFT_TIMEOUT_SEC = 660        # 11分経過で安全に切り上げてGASへ保存
 DOMAIN_AGE_LIMIT_DAYS = 183
 
@@ -92,10 +92,8 @@ EXCLUDED_SUBDOMAIN_PREFIX = re.compile(
     re.IGNORECASE
 )
 
-# デモ・モック用ドメイン名パターン
 DEMO_DOMAIN_PATTERN = re.compile(r"(^|[\-\.])(demo|mock|sample|staging|stg|sandbox)([\-\.]|$)", re.IGNORECASE)
 
-# 同業他社（Web制作・SNS運用・アプリ開発・SEO等）の業種詳細除外ワード
 COMPETITOR_DETAIL_PATTERN = re.compile(
     r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
     r"SNS運用|SNSマーケティング|SEO対策|Webマーケティング|インターネット広告|デジタルマーケティング|"
@@ -130,6 +128,8 @@ def resolve_available_gemini_models() -> list[str]:
         "gemini-3.1-flash",
         "gemini-3.0-flash",
         "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
         "gemini-flash-latest"
     ]
     available = []
@@ -145,9 +145,9 @@ def resolve_available_gemini_models() -> list[str]:
 
     ordered = [p for p in preferred_order if p in available]
     for a in available:
-        if a not in ordered and not a.startswith("gemini-2."):
+        if a not in ordered:
             ordered.append(a)
-    return ordered if ordered else ["gemini-3.1-flash-lite"]
+    return ordered if ordered else ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
 
 def normalize_domain(domain: str) -> str:
     d = domain.strip().lower()
@@ -562,7 +562,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 {sites_block}
 """
     model_idx = 0
-    for attempt in range(4):
+    for attempt in range(len(candidate_models) + 2):
         model_name = candidate_models[min(model_idx, len(candidate_models) - 1)]
         try:
             response = await asyncio.to_thread(
@@ -578,13 +578,15 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
             return res_json if isinstance(res_json, list) else []
         except Exception as e:
             err_str = str(e)
-            if "404" in err_str:
+            if "404" in err_str or "RESOURCE_EXHAUSTED" in err_str or "PerDay" in err_str:
                 model_idx += 1
                 wait_sec = 2
             else:
-                wait_sec = 10 * (attempt + 1)
-            print(f"[{TARGET_OPERATOR}] Gemini APIリトライ ({attempt + 1}/4, model={model_name}, {wait_sec}s): {e}")
+                wait_sec = 10
+            print(f"[{TARGET_OPERATOR}] Gemini APIモデル切替/リトライ ({attempt + 1}, model={model_name}, {wait_sec}s)")
             await asyncio.sleep(wait_sec)
+            if model_idx >= len(candidate_models):
+                break
     return []
 
 async def main():
@@ -594,7 +596,7 @@ async def main():
         await asyncio.sleep(offset)
 
     candidate_models = resolve_available_gemini_models()
-    print(f"[{TARGET_OPERATOR}] 利用可能Geminiモデル候補: {candidate_models[:3]}")
+    print(f"[{TARGET_OPERATOR}] 利用可能Geminiモデル候補: {candidate_models[:4]}")
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     cert_cutoff_dt = now_utc - datetime.timedelta(days=90)
@@ -699,7 +701,6 @@ async def main():
         new_rows = []
         unmatched_rows = []
 
-        # 10件ずつバッチ処理してAPI往復回数を半減
         for i in range(0, len(valid_sites), 10):
             if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC:
                 print(f"[{TARGET_OPERATOR}] セーフティタイマー到達のため安全に切り上げてGASへ保存します。")
@@ -722,7 +723,6 @@ async def main():
                 detail_ind = str(ai_res.get("industry_detail", "")).strip()
                 phone = str(ai_res.get("phone", "")).strip()
 
-                # 会社名・都道府県が空欄のノイズや同業他社をプログラム側でも確実にブロック
                 if not company_name or not pref or pref not in VALID_JP_PREFECTURES:
                     continue
                 if major_ind == "IT・Web・通信" or COMPETITOR_DETAIL_PATTERN.search(detail_ind):
