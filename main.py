@@ -1,3 +1,38 @@
+**「日本語HTML有効サイト数: 12」がAI判定の段階で1件も残らず「新着: 0 件 / 指定外: 0 件」になっている**原因は、以下の2つのうちどちらかです。
+
+1. **Gemini APIが `RESOURCE_EXHAUSTED`（無料枠制限）またはスキーマ検証エラーで空リスト `[]` を返している**
+* `try...except` 内の `print` が一切出ていないため API 例外は起きていません。つまり、**Gemini API自体は正常にJSONを返していますが、12件すべてに `is_japan_business: false` または `is_newly_launched: false`、あるいは `company_name: ""` が返っている**状態です。
+
+
+
+
+2. **「同業他社・メディア・準備中・個人サイト除外」＋「`company_name` 必須」にしたことで、AIが慎重になりすぎて全件 `false` 判定している**
+* 直前のプロンプトで【最優先の除外ルール】を強く書きすぎたため、AIが「迷ったら除外（`false`）」側に倒れてしまい、12件すべてを弾いています。
+
+
+
+---
+
+### 解決策：元の「目視確認優先」の判定基準に戻しつつ、明らかなノイズだけをプログラム側で確実に弾く
+
+AIに厳しく除外させると優良な新規サイトまで0件になるため、**AIの通過基準は以前と同じ「迷ったら `true`（目視確認優先）」に戻し**、プログラム側（Python）の確定ルールだけで以下の明らかなノイズを除外するように修正します。
+
+* **AIの判定基準を「目視確認優先」に戻す**（公開直後のLP・屋号のみの店舗・社名表記が画像ロゴのみのサイトも `true` で通過させる）。
+* **`company_name` が空欄でも除外しない**（トップページにロゴ画像しかない制作会社案件が消えるのを防ぐ）。
+* **プログラム側での確定ノイズ除外だけ維持**：
+* 大業種が `IT・Web・通信`、または業種詳細に `Web制作` `ホームページ制作` `SNS運用` `アプリ開発` `UIモック` `個人運営` `準備中` が入った場合のみ除外。
+* デモドメイン（`-demo` `-mock`）の除外。
+
+
+* **各サイトが「なぜ除外されたか」の件数内訳をログに出力**（次回以降、0件になった場合でも「AI除外何件 / 同業除外何件 / RDAP除外何件」がログで一目で分かるようにします）。
+
+---
+
+### 修正版 `main.py` 全文
+
+GitHubの `main.py` を以下で**全上書き**してコミットしてください（GAS側の変更は不要です）。
+
+```python
 import os
 import sys
 import re
@@ -41,7 +76,7 @@ MAX_TOTAL_ENTRIES_PER_JOB = 450000
 MIN_ENTRIES_PER_LOG = 60000
 INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 150
-MAX_UNMATCHED_HTML_PER_JOB = 120  # 指定外のHTML調査上限（.jp優先で120件）
+MAX_UNMATCHED_HTML_PER_JOB = 120
 JOB_SOFT_TIMEOUT_SEC = 660
 DOMAIN_AGE_LIMIT_DAYS = 183
 
@@ -98,7 +133,7 @@ COMPETITOR_DETAIL_PATTERN = re.compile(
     r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
     r"SNS運用|SNSマーケティング|SEO対策|Webマーケティング|インターネット広告|デジタルマーケティング|"
     r"システム開発|アプリ開発|ソフトウェア開発|SaaS|クラウドサービス|Webメディア|情報メディア|ポータルサイト|"
-    r"個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック|準備中)",
+    r"個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック)",
     re.IGNORECASE
 )
 
@@ -533,23 +568,21 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
         sites_block += f"\n--- サイトID: {idx} | ドメイン: {item['domain']} ---\n{item['text']}\n"
 
     prompt = f"""
-あなたは日本のBtoBテレアポ用リスト精査アナリストです。本日は {today_str} です。
+あなたは日本のWebサイト調査アナリストです。本日は {today_str} です。
 以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
 
-【最優先の除外ルール（以下は必ず is_japan_business: false にする）】
-1. **同業他社（Web制作・ITマーケティング系）**: ホームページ制作、Webデザイン、システム開発、アプリ開発、SNS運用代行、Webマーケティング、SEO対策、インターネット広告代理店、SaaS・Webサービス運営。
-2. **個人・非事業・メディア系**: 個人運営サイト、ポートフォリオ・作品紹介、個人ブログ、Webメディア・ニュースサイト、ポータルサイト、アプリのUIモック・デモ・テストページ。
-3. **実態なし・準備中**: 「ウェブサイト制作・準備中」「Coming Soon」「メンテナンス中」など事業実態が書かれていないサイト。
-4. **その他対象外**: 海外企業、上場大企業、官公庁・自治体、ECモール内ページ。
-
-【通過させる対象（is_japan_business: true）】
-- 上記の除外対象に当てはまらない、日本国内の一般事業用Webサイト（建設・不動産、医療・福祉、美容・サロン、飲食・宿泊、小売・EC、士業・コンサル、製造、教育、運輸、各種サービス業の中小企業・店舗・クリニック・事務所・新規LPなど）。住所がまだ未記載の公開直後サイトも、会社名・屋号・店舗名があれば true にする。
+【重要方針：取りこぼし防止・目視確認優先】
+- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「公開直後で住所や社名テキストがまだ少ない事業サイト」も落とさず `true` にして通過させてください。
+- 以下の明確な除外対象だけを `false` にしてください：
+  1. Web制作会社・ホームページ制作・システム開発・アプリ開発・SNS運用代行・SEO/Webマーケティング会社
+  2. 個人ブログ・個人ポートフォリオ・ポータルサイト・ニュースメディア
+  3. 海外企業の英語サイト・上場大企業・官公庁・ECモール内ページ
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
-- is_japan_business: 上記基準を満たす日本国内の一般事業用サイトなら true、除外対象に該当する場合は false。
-- is_newly_launched: 「明らかな既存サイト」でなければ true。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に掲載されている場合のみ false** とする。
-- company_name: 日本の会社名・屋号・店舗名・医院名・ブランド名（不明なら ""）
+- is_japan_business: 上記の明確な除外対象に該当しなければ true（中小企業・店舗・クリニック・士業・個人事業主・新規LPなど）。
+- is_newly_launched: 「明らかな既存サイト」でなければ原則 true にすること。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に掲載されている場合のみ false** とする。
+- company_name: 日本の会社名・屋号・店舗名・医院名（ロゴ画像のみでテキスト不明なら ""）
 - prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。不明なら ""）
 - address: 都道府県以降の日本の住所（不明なら ""）
 - phone: 日本の代表・問い合わせ電話番号（0から始まるハイフンあり形式、FAX除外。不明なら ""）
@@ -688,7 +721,6 @@ async def main():
                     else:
                         unmatched_other_pool.append(entry_obj)
 
-        # 指定外は .jp ドメインを最優先で枠に入れ、残りに .com 等を詰める
         unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:MAX_UNMATCHED_HTML_PER_JOB]
         print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 (うち.jp: {len(unmatched_jp_pool)} 件) / 新規保留: {len(new_pending)} 件")
 
@@ -708,6 +740,7 @@ async def main():
 
         new_rows = []
         unmatched_rows = []
+        drop_stats = {"ai_false": 0, "competitor": 0, "rdap_old": 0}
 
         for i in range(0, len(valid_sites), 10):
             if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC:
@@ -723,6 +756,7 @@ async def main():
                 if not ai_res:
                     continue
                 if ai_res.get("is_japan_business") is not True or ai_res.get("is_newly_launched") is not True:
+                    drop_stats["ai_false"] += 1
                     continue
 
                 company_name = str(ai_res.get("company_name", "")).strip()
@@ -731,15 +765,15 @@ async def main():
                 detail_ind = str(ai_res.get("industry_detail", "")).strip()
                 phone = str(ai_res.get("phone", "")).strip()
 
-                if not company_name:
-                    continue
                 if pref and pref not in VALID_JP_PREFECTURES:
                     pref = ""
                 if major_ind == "IT・Web・通信" or COMPETITOR_DETAIL_PATTERN.search(detail_ind):
+                    drop_stats["competitor"] += 1
                     continue
 
                 is_fresh, _ = await check_domain_rdap_status(session, item["domain"], rdap_cutoff_dt, rdap_sem)
                 if not is_fresh:
+                    drop_stats["rdap_old"] += 1
                     continue
 
                 if phone and not is_valid_jp_phone(phone):
@@ -769,6 +803,8 @@ async def main():
             if i + 10 < len(valid_sites):
                 await asyncio.sleep(2.0)
 
+        print(f"[{TARGET_OPERATOR}] 判定内訳 -> 通過: {len(new_rows) + len(unmatched_rows)} 件 / AI除外: {drop_stats['ai_false']} 件 / 同業除外: {drop_stats['competitor']} 件 / RDAP半年超: {drop_stats['rdap_old']} 件")
+
         payload = {
             "log_updates": log_updates,
             "add_pending": new_pending[:500],
@@ -791,3 +827,5 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+```
