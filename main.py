@@ -44,6 +44,7 @@ MIN_ENTRIES_PER_LOG = 150000
 INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 200
 MAX_UNMATCHED_HTML_PER_JOB = 600
+GEMINI_BATCH_SIZE = 30
 JOB_SOFT_TIMEOUT_SEC = 720  # 12分安全枠（15分制限の手前で進捗インデックスを確実に保存）
 
 OPERATOR_START_OFFSET = {
@@ -82,7 +83,8 @@ EXCLUDED_PLATFORM_PATTERN = re.compile(
     r"wixsite\.com|peraichi\.com|jimdofree\.com|jimdosite\.com|weebly\.com|strikingly\.com|"
     r"canva\.site|myportfolio\.com|webnode\.jp|crayonsite\.net|"
     r"rakuten\.co\.jp|stores\.jp|thebase\.in|base\.shop|myshopify\.com|makeshop\.jp|shop-pro\.jp|"
-    r"xsrv\.jp|sakura\.ne\.jp|lolipop\.jp|heteml\.net|coreserver\.jp|starfree\.jp|wp\.xdomain\.jp"
+    r"xsrv\.jp|sakura\.ne\.jp|lolipop\.jp|heteml\.net|coreserver\.jp|starfree\.jp|wp\.xdomain\.jp|"
+    r"cfbx\.jp|mixh\.jp"
     r")$",
     re.IGNORECASE
 )
@@ -95,11 +97,16 @@ EXCLUDED_SUBDOMAIN_PREFIX = re.compile(
 
 DEMO_DOMAIN_PATTERN = re.compile(r"(^|[\-\.])(demo|mock|sample|staging|stg|sandbox)([\-\.]|$)", re.IGNORECASE)
 
+SPAM_RANDOM_DOMAIN_PATTERN = re.compile(
+    r"(?:^[a-z0-9]{5,8}\.(?:shop|online|site|click|info|work|xyz)$|^[a-z]{4,6}\.[a-z0-9]{5,8}\.)",
+    re.IGNORECASE
+)
+
 COMPETITOR_DETAIL_PATTERN = re.compile(
     r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
     r"SNS運用|SNSマーケティング|SEO対策|Webマーケティング|インターネット広告|デジタルマーケティング|"
     r"システム開発|アプリ開発|ソフトウェア開発|SaaS|クラウドサービス|Webメディア|情報メディア|ポータルサイト|"
-    r"個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック)",
+    r"比較サイト|ランキングサイト|アフィリエイト|個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック)",
     re.IGNORECASE
 )
 
@@ -108,38 +115,44 @@ PRELAUNCH_TEXT_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# 米国・欧州の巨大ホスティング専用ASN（海外の一般.comゴミサイトをHTMLアクセス前に高速除外し、日本のサイトを救う）
-# ※Cloudflare / AWS / GCP / Vercel / Netlify / Fastly / Studio / 日本国内IPはすべて通す
+# 指定外（非.jp）の事前絞り込み用：日本国内の実在事業・店舗・法人シグナル（API枠の浪費防止）
+JP_BUSINESS_SIGNAL_PATTERN = re.compile(
+    r"(株式会社|有限会社|合同会社|合資会社|医療法人|社会福祉法人|一般社団法人|一般財団法人|NPO法人|"
+    r"弁護士|税理士|司法書士|行政書士|社会保険労務士|クリニック|医院|歯科|整骨院|接骨院|薬局|サロン|美容室|"
+    r"代表取締役|院長|理事長|所長|〒\s*\d{3}[\-ー]?\d{4}|会社概要|法人概要|特定商取引法|"
+    r"東京都|大阪府|神奈川県|愛知県|埼玉県|千葉県|兵庫県|北海道|福岡県|静岡県|茨城県|広島県|京都府|宮城県|新潟県|長野県|岐阜県|群馬県|栃木県|岡山県|福島県|三重県|熊本県|鹿児島県|沖縄県|滋賀県|山口県|愛媛県|長崎県|奈良県|青森県|岩手県|大分県|石川県|山形県|宮崎県|富山県|秋田県|香川県|和歌山県|佐賀県|山梨県|福井県|徳島県|高知県|島根県|鳥取県)"
+)
+
 OVERSEAS_BULK_HOSTING_CIDRS = [
-    ipaddress.ip_network("23.227.38.0/24"),   # Shopify overseas
-    ipaddress.ip_network("34.102.136.0/24"),  # Google Sites / generic US
-    ipaddress.ip_network("35.208.0.0/12"),    # GCP US-central
-    ipaddress.ip_network("35.224.0.0/12"),    # GCP US
-    ipaddress.ip_network("50.62.0.0/15"),     # GoDaddy US
-    ipaddress.ip_network("64.202.160.0/19"),  # GoDaddy US
-    ipaddress.ip_network("66.96.128.0/18"),   # Endurance / Bluehost US
-    ipaddress.ip_network("66.147.240.0/20"),  # Bluehost US
-    ipaddress.ip_network("68.178.208.0/20"),  # GoDaddy US
-    ipaddress.ip_network("72.167.0.0/16"),    # GoDaddy US
-    ipaddress.ip_network("74.208.0.0/16"),    # 1&1 IONOS US/DE
-    ipaddress.ip_network("82.165.0.0/16"),    # IONOS EU
-    ipaddress.ip_network("85.214.0.0/15"),    # Strato EU
-    ipaddress.ip_network("92.204.0.0/15"),    # HostEurope
-    ipaddress.ip_network("107.180.0.0/16"),   # GoDaddy US
-    ipaddress.ip_network("148.72.0.0/16"),    # GoDaddy US
-    ipaddress.ip_network("162.241.0.0/16"),   # Bluehost / HostGator US
-    ipaddress.ip_network("162.255.119.0/24"), # Namecheap parking
-    ipaddress.ip_network("173.201.0.0/16"),   # GoDaddy US
-    ipaddress.ip_network("184.168.0.0/16"),   # GoDaddy US
-    ipaddress.ip_network("185.27.134.0/24"),  # iFastNet free hosting
-    ipaddress.ip_network("185.230.63.0/24"),  # Wix global
-    ipaddress.ip_network("192.185.0.0/16"),   # HostGator US
-    ipaddress.ip_network("198.54.112.0/20"),  # Namecheap US
-    ipaddress.ip_network("198.71.128.0/17"),  # GoDaddy US
-    ipaddress.ip_network("208.91.196.0/22"),  # Confluence / parking
-    ipaddress.ip_network("208.109.0.0/16"),   # GoDaddy US
-    ipaddress.ip_network("216.239.32.0/21"),  # Google generic parking/blogger
-    ipaddress.ip_network("217.160.0.0/16"),   # IONOS EU
+    ipaddress.ip_network("23.227.38.0/24"),
+    ipaddress.ip_network("34.102.136.0/24"),
+    ipaddress.ip_network("35.208.0.0/12"),
+    ipaddress.ip_network("35.224.0.0/12"),
+    ipaddress.ip_network("50.62.0.0/15"),
+    ipaddress.ip_network("64.202.160.0/19"),
+    ipaddress.ip_network("66.96.128.0/18"),
+    ipaddress.ip_network("66.147.240.0/20"),
+    ipaddress.ip_network("68.178.208.0/20"),
+    ipaddress.ip_network("72.167.0.0/16"),
+    ipaddress.ip_network("74.208.0.0/16"),
+    ipaddress.ip_network("82.165.0.0/16"),
+    ipaddress.ip_network("85.214.0.0/15"),
+    ipaddress.ip_network("92.204.0.0/15"),
+    ipaddress.ip_network("107.180.0.0/16"),
+    ipaddress.ip_network("148.72.0.0/16"),
+    ipaddress.ip_network("162.241.0.0/16"),
+    ipaddress.ip_network("162.255.119.0/24"),
+    ipaddress.ip_network("173.201.0.0/16"),
+    ipaddress.ip_network("184.168.0.0/16"),
+    ipaddress.ip_network("185.27.134.0/24"),
+    ipaddress.ip_network("185.230.63.0/24"),
+    ipaddress.ip_network("192.185.0.0/16"),
+    ipaddress.ip_network("198.54.112.0/20"),
+    ipaddress.ip_network("198.71.128.0/17"),
+    ipaddress.ip_network("208.91.196.0/22"),
+    ipaddress.ip_network("208.109.0.0/16"),
+    ipaddress.ip_network("216.239.32.0/21"),
+    ipaddress.ip_network("217.160.0.0/16"),
 ]
 
 FALLBACK_LOGS = {
@@ -172,17 +185,19 @@ def is_overseas_bulk_hosting(ip_str: str) -> bool:
 def resolve_available_gemini_models() -> list[str]:
     preferred_order = [
         "gemini-3.1-flash-lite",
+        "gemini-3.5-flash",
         "gemini-3.1-flash",
         "gemini-3.0-flash",
         "gemini-3-flash-preview",
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash",
         "gemini-flash-latest"
     ]
+    deprecated_prefixes = ("gemini-1.", "gemini-2.0", "gemini-2.5")
     available = []
     try:
         for m in client.models.list():
             name = (getattr(m, "name", "") or "").replace("models/", "")
+            if name.startswith(deprecated_prefixes):
+                continue
             methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
             if "flash" in name.lower() and (not methods or "generateContent" in methods):
                 if "embedding" not in name.lower() and "image" not in name.lower() and "audio" not in name.lower():
@@ -194,7 +209,7 @@ def resolve_available_gemini_models() -> list[str]:
     for a in available:
         if a not in ordered:
             ordered.append(a)
-    return ordered if ordered else ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+    return ordered if ordered else ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"]
 
 def normalize_domain(domain: str) -> str:
     d = domain.strip().lower()
@@ -209,6 +224,8 @@ def is_valid_business_domain(domain: str) -> bool:
     if EXCLUDED_SUBDOMAIN_PREFIX.search(domain):
         return False
     if DEMO_DOMAIN_PATTERN.search(domain):
+        return False
+    if SPAM_RANDOM_DOMAIN_PATTERN.search(domain):
         return False
 
     parts = domain.split(".")
@@ -317,12 +334,10 @@ async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, bas
     print(f"[{log_key}] 差分取得: {current_idx} -> {target_end} (最新: {tree_size} / 残りラグ: {tree_size - current_idx})")
 
     extracted = set()
-    # 並列バッチ取得（1024件ずつ同時に4リクエスト＝4096件単位で高速消化し網羅性を担保）
     while current_idx <= target_end:
         if time.monotonic() - job_start_ts > 240:
             break
 
-        tasks = []
         batch_ranges = []
         temp_idx = current_idx
         for _ in range(4):
@@ -556,9 +571,9 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         for tag in s_obj(["script", "style", "noscript", "svg"]):
             tag.decompose()
         full_str = re.sub(r"\s+", " ", s_obj.get_text(separator=" ", strip=True))
-        if len(full_str) <= 2800:
+        if len(full_str) <= 2200:
             return full_str
-        return f"{full_str[:1800]} ... {full_str[-1000:]}"
+        return f"{full_str[:1400]} ... {full_str[-800:]}"
 
     tel_numbers = extract_tel_candidates(soup, soup.get_text(" ", strip=True))
     top_text = extract_head_and_footer(soup)
@@ -585,7 +600,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                     sub_soup = BeautifulSoup(sub_bytes, "html.parser")
                     tel_numbers.update(extract_tel_candidates(sub_soup, sub_soup.get_text(" ", strip=True)))
                     level3_candidates.extend(collect_priority_links(sub_soup, sub_url, final_netloc, seen_urls))
-                    combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1400]}"
+                    combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1100]}"
         except Exception:
             pass
 
@@ -598,7 +613,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                         l3_bytes = await l3_resp.read()
                         l3_soup = BeautifulSoup(l3_bytes, "html.parser")
                         tel_numbers.update(extract_tel_candidates(l3_soup, l3_soup.get_text(" ", strip=True)))
-                        combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:1200]}"
+                        combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:900]}"
             except Exception:
                 pass
 
@@ -617,16 +632,21 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                         found = extract_tel_candidates(fb_soup, fb_soup.get_text(" ", strip=True))
                         if found:
                             tel_numbers.update(found)
-                            combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:1000]}"
+                            combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:800]}"
                             break
             except Exception:
                 pass
 
+    # 指定外かつ非.jpドメインは、日本の法人・店舗・電話番号シグナルがない場合（海外サイトや個人ブログ）をAI呼び出し前に除外
+    if not is_matched_ip and not domain.endswith(".jp"):
+        if not tel_numbers and not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
+            return "skip", "", ""
+
     if tel_numbers:
         combined_text += f"\n【検出電話番号候補】: {', '.join(sorted(tel_numbers))}"
-    return "ok", combined_text[:6500], page_title
+    return "ok", combined_text[:4500], page_title
 
-async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> list[dict]:
+async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> tuple[bool, list[dict]]:
     sites_block = ""
     for idx, item in enumerate(site_items):
         sites_block += f"\n--- サイトID: {idx} | ドメイン: {item['domain']} ---\n{item['text']}\n"
@@ -639,7 +659,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 - 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「1ページ完結型のLP」「公開直後でメタ情報・OGP中心の事業サイト」も落とさず `true` にして通過させてください。
 - 以下の明確な除外対象だけを `false` にしてください：
   1. Web制作会社・ホームページ制作・システム開発・アプリ開発・SNS運用代行・SEO/Webマーケティング会社
-  2. 個人ブログ・個人ポートフォリオ・ポータルサイト・ニュースメディア
+  2. 個人ブログ・個人ポートフォリオ・ポータルサイト・比較ランキングサイト・ニュースメディア
   3. 海外企業の英語サイト・上場大企業・官公庁・ECモール内ページ
 
 【各フィールドの判定・抽出基準】
@@ -672,7 +692,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
                 )
             )
             res_json = json.loads(response.text)
-            return res_json if isinstance(res_json, list) else []
+            return True, (res_json if isinstance(res_json, list) else [])
         except Exception as e:
             err_str = str(e)
             short_err = err_str.splitlines()[0][:140]
@@ -680,12 +700,12 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
                 model_idx += 1
                 wait_sec = 2
             else:
-                wait_sec = 10
+                wait_sec = 8
             print(f"[{TARGET_OPERATOR}] Gemini切替/リトライ ({attempt + 1}, model={model_name}): {short_err}")
             await asyncio.sleep(wait_sec)
             if model_idx >= len(candidate_models):
                 break
-    return []
+    return False, []
 
 async def main():
     job_start_ts = time.monotonic()
@@ -787,7 +807,6 @@ async def main():
                     else:
                         unmatched_other_pool.append(entry_obj)
 
-        # .jp をすべて優先確保した上で、残りの調査枠を日本のクラウド・一般サーバーの .com / .net 等に割り当て
         unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:max(len(unmatched_jp_pool), MAX_UNMATCHED_HTML_PER_JOB)]
         print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, 非JP: {len(unmatched_other_pool)}, 海外ホスティング除外: {skipped_overseas_bulk}) / 新規保留: {len(new_pending)} 件")
 
@@ -828,14 +847,21 @@ async def main():
         new_rows = []
         unmatched_rows = []
         drop_stats = {"ai_false": 0, "competitor": 0}
+        ai_failed = False
 
-        for i in range(0, len(valid_sites), 10):
+        for i in range(0, len(valid_sites), GEMINI_BATCH_SIZE):
             if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC:
-                print(f"[{TARGET_OPERATOR}] セーフティタイマー到達のため安全に切り上げてGASへ保存します。")
+                print(f"[{TARGET_OPERATOR}] セーフティタイマー到達のため安全に切り上げます（未処理分は次回再取得するためCTインデックスは保留）。")
+                ai_failed = True
                 break
 
-            batch = valid_sites[i:i + 10]
-            ai_results = await analyze_batch_with_gemini(batch, today_jst, candidate_models)
+            batch = valid_sites[i:i + GEMINI_BATCH_SIZE]
+            ok, ai_results = await analyze_batch_with_gemini(batch, today_jst, candidate_models)
+            if not ok:
+                print(f"[{TARGET_OPERATOR}] Gemini API上限/エラーのため未判定分の取りこぼしを防止（CTインデックスは進めず次回持ち越し）")
+                ai_failed = True
+                break
+
             res_map = {r.get("id"): r for r in ai_results if isinstance(r, dict)}
 
             for idx, item in enumerate(batch):
@@ -882,15 +908,16 @@ async def main():
                 else:
                     unmatched_rows.append(row_data)
 
-            if i + 10 < len(valid_sites):
+            if i + GEMINI_BATCH_SIZE < len(valid_sites):
                 await asyncio.sleep(2.0)
 
         print(f"[{TARGET_OPERATOR}] 判定内訳 -> 通過: {len(new_rows) + len(unmatched_rows)} 件 / AI除外: {drop_stats['ai_false']} 件 / 同業除外: {drop_stats['competitor']} 件")
 
+        # AIがエラー（429等）で全件判定しきれなかった場合は log_updates と remove_pending を空にし、次回確実に再取得・網羅させる
         payload = {
-            "log_updates": log_updates,
+            "log_updates": {} if ai_failed else log_updates,
             "add_pending": new_pending[:500],
-            "remove_pending": resolved_pending,
+            "remove_pending": [] if ai_failed else resolved_pending,
             "rows": new_rows,
             "unmatched_rows": unmatched_rows,
             "prelaunch_rows": prelaunch_rows
@@ -901,7 +928,7 @@ async def main():
                 async with session.post(GAS_WEBAPP_URL, json=payload, timeout=30) as post_resp:
                     res_data = await post_resp.json()
                     if res_data.get("status") == "ok":
-                        print(f"[{TARGET_OPERATOR}] GAS送信完了（新着: {res_data.get('added', 0)} 件 / 指定外: {res_data.get('added_unmatched', 0)} 件 / 公開前: {res_data.get('added_prelaunch', 0)} 件）")
+                        print(f"[{TARGET_OPERATOR}] GAS送信完了（新着: {res_data.get('added', 0)} 件 / 指定外: {res_data.get('added_unmatched', 0)} 件 / 公開前: {res_data.get('added_prelaunch', 0)} 件 / 進捗保存: {'保留(次回リトライ)' if ai_failed else '更新完了'}）")
                         break
                     print(f"[{TARGET_OPERATOR}] GASロック待機リトライ ({attempt + 1}/5): {res_data}")
             except Exception as e:
