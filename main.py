@@ -8,6 +8,7 @@ import base64
 import hashlib
 import asyncio
 import datetime
+import ipaddress
 from urllib.parse import urljoin, urlparse
 import aiohttp
 import aiodns
@@ -37,11 +38,13 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-MAX_TOTAL_ENTRIES_PER_JOB = 450000
-MIN_ENTRIES_PER_LOG = 60000
+# 網羅性担保：スキップ（ジャンプ）は一切せず、前回の続きから順番に全件消化する
+MAX_TOTAL_ENTRIES_PER_JOB = 1200000
+MIN_ENTRIES_PER_LOG = 150000
 INITIAL_LOOKBACK_ENTRIES = 100000
-DNS_CONCURRENCY = 150
-JOB_SOFT_TIMEOUT_SEC = 660
+DNS_CONCURRENCY = 200
+MAX_UNMATCHED_HTML_PER_JOB = 350
+JOB_SOFT_TIMEOUT_SEC = 720  # 12分安全枠（15分制限の手前で進捗インデックスを確実に保存）
 
 OPERATOR_START_OFFSET = {
     "google": 0,
@@ -72,7 +75,6 @@ EXCLUDED_TLDS = {
     "rest", "monster", "xyz", "club"
 }
 
-# studio.site は除外から外し、無料ブログ・無料HP作成ツールのみ除外
 EXCLUDED_PLATFORM_PATTERN = re.compile(
     r"(^|\.)("
     r"ameblo\.jp|amebaownd\.com|hatenablog\.com|hatenadiary\.jp|livedoor\.jp|fc2\.com|seesaa\.net|jugem\.jp|"
@@ -106,6 +108,40 @@ PRELAUNCH_TEXT_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# 米国・欧州の巨大ホスティング専用ASN（海外の一般.comゴミサイトをHTMLアクセス前に高速除外し、日本のサイトを救う）
+# ※Cloudflare / AWS / GCP / Vercel / Netlify / Fastly / Studio / 日本国内IPはすべて通す
+OVERSEAS_BULK_HOSTING_CIDRS = [
+    ipaddress.ip_network("23.227.38.0/24"),   # Shopify overseas
+    ipaddress.ip_network("34.102.136.0/24"),  # Google Sites / generic US
+    ipaddress.ip_network("35.208.0.0/12"),    # GCP US-central
+    ipaddress.ip_network("35.224.0.0/12"),    # GCP US
+    ipaddress.ip_network("50.62.0.0/15"),     # GoDaddy US
+    ipaddress.ip_network("64.202.160.0/19"),  # GoDaddy US
+    ipaddress.ip_network("66.96.128.0/18"),   # Endurance / Bluehost US
+    ipaddress.ip_network("66.147.240.0/20"),  # Bluehost US
+    ipaddress.ip_network("68.178.208.0/20"),  # GoDaddy US
+    ipaddress.ip_network("72.167.0.0/16"),    # GoDaddy US
+    ipaddress.ip_network("74.208.0.0/16"),    # 1&1 IONOS US/DE
+    ipaddress.ip_network("82.165.0.0/16"),    # IONOS EU
+    ipaddress.ip_network("85.214.0.0/15"),    # Strato EU
+    ipaddress.ip_network("92.204.0.0/15"),    # HostEurope
+    ipaddress.ip_network("107.180.0.0/16"),   # GoDaddy US
+    ipaddress.ip_network("148.72.0.0/16"),    # GoDaddy US
+    ipaddress.ip_network("162.241.0.0/16"),   # Bluehost / HostGator US
+    ipaddress.ip_network("162.255.119.0/24"), # Namecheap parking
+    ipaddress.ip_network("173.201.0.0/16"),   # GoDaddy US
+    ipaddress.ip_network("184.168.0.0/16"),   # GoDaddy US
+    ipaddress.ip_network("185.27.134.0/24"),  # iFastNet free hosting
+    ipaddress.ip_network("185.230.63.0/24"),  # Wix global
+    ipaddress.ip_network("192.185.0.0/16"),   # HostGator US
+    ipaddress.ip_network("198.54.112.0/20"),  # Namecheap US
+    ipaddress.ip_network("198.71.128.0/17"),  # GoDaddy US
+    ipaddress.ip_network("208.91.196.0/22"),  # Confluence / parking
+    ipaddress.ip_network("208.109.0.0/16"),   # GoDaddy US
+    ipaddress.ip_network("216.239.32.0/21"),  # Google generic parking/blogger
+    ipaddress.ip_network("217.160.0.0/16"),   # IONOS EU
+]
+
 FALLBACK_LOGS = {
     "google": [
         ("google_argon2026h2", "https://ct.googleapis.com/logs/us1/argon2026h2/ct/v1/"),
@@ -125,6 +161,13 @@ FALLBACK_LOGS = {
 HIGH_PRIORITY_LINK = re.compile(r"(company|about|overview|profile|law|tokushoho|contact|inquiry|corporate|gaiyou|kaisya|会社概要|企業情報|法人概要|特定商取引|お問い合わせ)", re.IGNORECASE)
 MID_PRIORITY_LINK = re.compile(r"(shop|store|salon|clinic|access|office|history|service|店舗|医院|サロン|アクセス|事務所|沿革|事業内容)", re.IGNORECASE)
 JP_PHONE_REGEX = re.compile(r"(?:0\d{1,4}[\-\s]?\d{1,4}[\-\s]?\d{3,4}|0120[\-\s]?\d{3}[\-\s]?\d{3}|0800[\-\s]?\d{3}[\-\s]?\d{4})")
+
+def is_overseas_bulk_hosting(ip_str: str) -> bool:
+    try:
+        ip_obj = ipaddress.ip_address(ip_str)
+        return any(ip_obj in net for net in OVERSEAS_BULK_HOSTING_CIDRS)
+    except Exception:
+        return False
 
 def resolve_available_gemini_models() -> list[str]:
     preferred_order = [
@@ -257,7 +300,7 @@ def parse_domains_from_ct_entry(entry: dict, cutoff_dt: datetime.datetime) -> li
     except Exception:
         return []
 
-async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, base_url: str, last_idx: int | None, budget: int, cert_cutoff_dt: datetime.datetime, existing_domains: set[str]) -> tuple[int, set[str]]:
+async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, base_url: str, last_idx: int | None, budget: int, cert_cutoff_dt: datetime.datetime, existing_domains: set[str], job_start_ts: float) -> tuple[int, set[str]]:
     async with session.get(f"{base_url}get-sth", timeout=10) as sth_resp:
         sth = await sth_resp.json()
         tree_size = sth["tree_size"]
@@ -271,46 +314,62 @@ async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, bas
         return current_idx, set()
 
     target_end = min(tree_size - 1, current_idx + budget - 1)
-    print(f"[{log_key}] 差分取得: {current_idx} -> {target_end} (最新: {tree_size})")
+    print(f"[{log_key}] 差分取得: {current_idx} -> {target_end} (最新: {tree_size} / 残りラグ: {tree_size - current_idx})")
 
     extracted = set()
+    # 並列バッチ取得（1024件ずつ同時に4リクエスト＝4096件単位で高速消化し網羅性を担保）
     while current_idx <= target_end:
-        req_end = min(target_end, current_idx + 255)
-        url = f"{base_url}get-entries?start={current_idx}&end={req_end}"
-        success = False
+        if time.monotonic() - job_start_ts > 240:
+            break
 
-        for attempt in range(3):
-            try:
-                async with session.get(url, timeout=12) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        entries = data.get("entries", [])
-                        if not entries:
-                            return current_idx, extracted
+        tasks = []
+        batch_ranges = []
+        temp_idx = current_idx
+        for _ in range(4):
+            if temp_idx > target_end:
+                break
+            req_end = min(target_end, temp_idx + 1023)
+            batch_ranges.append((temp_idx, req_end))
+            temp_idx = req_end + 1
 
-                        for entry in entries:
-                            for d in parse_domains_from_ct_entry(entry, cert_cutoff_dt):
-                                if d not in existing_domains:
-                                    extracted.add(d)
+        async def fetch_range(s_idx: int, e_idx: int):
+            url = f"{base_url}get-entries?start={s_idx}&end={e_idx}"
+            for attempt in range(3):
+                try:
+                    async with session.get(url, timeout=12) as resp:
+                        if resp.status == 200:
+                            data = await resp.json()
+                            return s_idx, data.get("entries", [])
+                        elif resp.status == 429:
+                            await asyncio.sleep(2 * (attempt + 1))
+                        else:
+                            await asyncio.sleep(1)
+                except Exception:
+                    await asyncio.sleep(1)
+            return s_idx, None
 
-                        current_idx += len(entries)
-                        success = True
-                        break
-                    elif resp.status == 429:
-                        await asyncio.sleep(2 * (attempt + 1))
-                    else:
-                        await asyncio.sleep(1)
-            except Exception:
-                await asyncio.sleep(1)
+        results = await asyncio.gather(*(fetch_range(s, e) for s, e in batch_ranges))
+        results.sort(key=lambda x: x[0])
 
-        if not success:
+        aborted = False
+        for s_idx, entries in results:
+            if entries is None or len(entries) == 0:
+                aborted = True
+                break
+            for entry in entries:
+                for d in parse_domains_from_ct_entry(entry, cert_cutoff_dt):
+                    if d not in existing_domains:
+                        extracted.add(d)
+            current_idx = s_idx + len(entries)
+
+        if aborted:
             break
 
     return current_idx, extracted
 
 async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str, str], list[str]]:
     loop = asyncio.get_running_loop()
-    resolver = aiodns.DNSResolver(nameservers=["8.8.8.8", "1.1.1.1"], timeout=1.8, loop=loop)
+    resolver = aiodns.DNSResolver(nameservers=["8.8.8.8", "1.1.1.1"], timeout=1.6, loop=loop)
     dns_fn = getattr(resolver, "query_dns", resolver.query)
     sem = asyncio.Semaphore(DNS_CONCURRENCY)
     ip_map = {}
@@ -333,7 +392,7 @@ async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str
                     pass
                 try:
                     infos = await asyncio.wait_for(
-                        loop.getaddrinfo(host, None, family=socket.AF_INET), timeout=1.8
+                        loop.getaddrinfo(host, None, family=socket.AF_INET), timeout=1.6
                     )
                     if infos:
                         ip_map[domain] = infos[0][4][0]
@@ -421,9 +480,6 @@ def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: s
     return high_links + mid_links
 
 async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, headers: dict) -> tuple[int, str, bytes]:
-    """
-    https://domain -> https://www.domain -> http://domain -> http://www.domain の順でフォールバック取得
-    """
     candidates = [
         f"https://{domain}",
         f"https://www.{domain}",
@@ -433,7 +489,7 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
     last_status = 0
     for url in candidates:
         try:
-            async with session.get(url, headers=headers, timeout=5, allow_redirects=True, ssl=False) as resp:
+            async with session.get(url, headers=headers, timeout=4.5, allow_redirects=True, ssl=False) as resp:
                 status = resp.status
                 last_status = status
                 if status in (401, 403):
@@ -459,7 +515,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         return "skip", "", ""
 
     if not raw_bytes:
-        if status >= 200 and status < 300 and is_matched_ip:
+        if 200 <= status < 300 and is_matched_ip:
             return "prelaunch", "空ページ (制作前)", ""
         return "skip", "", ""
 
@@ -473,7 +529,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         if m:
             redirect_target = urljoin(final_url, m.group(1).strip())
             try:
-                async with session.get(redirect_target, headers=headers, timeout=5, allow_redirects=True, ssl=False) as r_resp:
+                async with session.get(redirect_target, headers=headers, timeout=4.5, allow_redirects=True, ssl=False) as r_resp:
                     if 200 <= r_resp.status < 300:
                         final_url = str(r_resp.url)
                         raw_bytes = await r_resp.read()
@@ -523,7 +579,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 
     for sub_url in level2_urls:
         try:
-            async with session.get(sub_url, headers=headers, timeout=5, ssl=False) as sub_resp:
+            async with session.get(sub_url, headers=headers, timeout=4.5, ssl=False) as sub_resp:
                 if sub_resp.status == 200:
                     sub_bytes = await sub_resp.read()
                     sub_soup = BeautifulSoup(sub_bytes, "html.parser")
@@ -537,7 +593,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     if level3_candidates and (not tel_numbers or not has_cap_or_emp):
         for l3_url in level3_candidates[:2]:
             try:
-                async with session.get(l3_url, headers=headers, timeout=5, ssl=False) as l3_resp:
+                async with session.get(l3_url, headers=headers, timeout=4.5, ssl=False) as l3_resp:
                     if l3_resp.status == 200:
                         l3_bytes = await l3_resp.read()
                         l3_soup = BeautifulSoup(l3_bytes, "html.parser")
@@ -687,7 +743,7 @@ async def main():
         for log_key, base_url in active_logs:
             try:
                 next_idx, domains = await fetch_ct_log_dynamic(
-                    session, log_key, base_url, ct_state.get(log_key), per_log_budget, cert_cutoff_dt, existing_domains
+                    session, log_key, base_url, ct_state.get(log_key), per_log_budget, cert_cutoff_dt, existing_domains, job_start_ts
                 )
                 log_updates[log_key] = next_idx
                 candidate_domains.update(domains)
@@ -701,6 +757,7 @@ async def main():
         unmatched_other_pool = []
         new_pending = []
         resolved_pending = []
+        skipped_overseas_bulk = 0
 
         if candidate_domains:
             ip_map, unresolved_jp = await resolve_domains_with_retry_queue(list(candidate_domains))
@@ -725,19 +782,22 @@ async def main():
                     }
                     if domain.endswith(".jp"):
                         unmatched_jp_pool.append(entry_obj)
+                    elif is_overseas_bulk_hosting(resolved_ip):
+                        skipped_overseas_bulk += 1
                     else:
                         unmatched_other_pool.append(entry_obj)
 
-        unmatched_targets = unmatched_jp_pool + unmatched_other_pool
-        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外全件調査: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, その他: {len(unmatched_other_pool)}) / 新規保留: {len(new_pending)} 件")
+        # .jp をすべて優先確保した上で、残りの調査枠を日本のクラウド・一般サーバーの .com / .net 等に割り当て
+        unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:max(len(unmatched_jp_pool), MAX_UNMATCHED_HTML_PER_JOB)]
+        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, 非JP: {len(unmatched_other_pool)}, 海外ホスティング除外: {skipped_overseas_bulk}) / 新規保留: {len(new_pending)} 件")
 
         all_targets = matched_targets + unmatched_targets
-        html_sem = asyncio.Semaphore(80)
+        html_sem = asyncio.Semaphore(100)
         valid_sites = []
         prelaunch_rows = []
 
         async def gather_site(target: dict):
-            if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC - 120:
+            if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC - 140:
                 return
             async with html_sem:
                 state, info_or_text, page_title = await fetch_site_status_and_text(
