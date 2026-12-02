@@ -1,664 +1,793 @@
-/**
- * IP別自動振り分け＆直近1週間限定・高速検証エンジン
- * - 関数名固定: fetchLiveCTDomainsFromIP
- * - テレアポリスト（新規HP）が取得できないIPサブネットの自動学習・除外機能付き
- * - Cloudflare等の共用CDN帯域の自動スキップ
- * - 多重起動防止（LockService + タイムスタンプ管理）
- * - HTTPダウングレード・SSL警告・海外サイト・個人ブログの厳格除外
- */
-function fetchLiveCTDomainsFromIP() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(3000)) {
-    Logger.log("[スキップ] 別のプロセスがロックを保持しているため終了します。");
-    return;
-  }
+import os
+import sys
+import re
+import time
+import json
+import socket
+import base64
+import hashlib
+import asyncio
+import datetime
+from urllib.parse import urljoin, urlparse
+import aiohttp
+import aiodns
+from bs4 import BeautifulSoup
+from cryptography import x509
+from cryptography.x509.oid import NameOID
+from pydantic import BaseModel
+from google import genai
+from google.genai import types
 
-  const startTime = new Date().getTime();
-  const spreadsheet = SpreadsheetApp.getActiveSpreadsheet();
-  const scriptProperties = PropertiesService.getScriptProperties();
+GAS_WEBAPP_URL = os.environ["GAS_WEBAPP_URL"]
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+TARGET_OPERATOR = sys.argv[1] if len(sys.argv) > 1 else "google"
 
-  try {
-    // 二重起動防止
-    const runningSinceStr = scriptProperties.getProperty("IS_RUNNING_SINCE");
-    if (runningSinceStr) {
-      const runningSince = parseInt(runningSinceStr, 10);
-      if (!isNaN(runningSince) && (startTime - runningSince) < 330000) {
-        Logger.log("[スキップ] 別トリガーが現在稼働中のため重複実行を回避しました。");
-        return;
-      }
-    }
-    scriptProperties.setProperty("IS_RUNNING_SINCE", startTime.toString());
+client = genai.Client(api_key=GEMINI_API_KEY)
 
-    const targetIps = getTargetIpList(spreadsheet);
-    if (targetIps.length === 0) {
-      Logger.log("[エラー] 対象の IP アドレスが指定されていません。");
-      return;
-    }
+class SiteAnalysisResult(BaseModel):
+    id: int
+    is_japan_business: bool
+    is_newly_launched: bool
+    company_name: str
+    prefecture: str
+    address: str
+    phone: str
+    major_industry: str
+    industry_detail: str
+    capital: str
+    employees: str
 
-    // 連続0件IPの記録データ（学習型ブラックリスト）を読み込み
-    const zeroHitStatsStr = scriptProperties.getProperty("IP_ZERO_HIT_STATS");
-    const zeroHitStats = zeroHitStatsStr ? JSON.parse(zeroHitStatsStr) : {};
-    const MAX_CONSECUTIVE_ZERO = 3; // 3回連続で有効HPが0件のIPサブネットは探索対象から自動除外
+MAX_TOTAL_ENTRIES_PER_JOB = 450000
+MIN_ENTRIES_PER_LOG = 60000
+INITIAL_LOOKBACK_ENTRIES = 100000
+DNS_CONCURRENCY = 150
+JOB_SOFT_TIMEOUT_SEC = 660
+DOMAIN_AGE_LIMIT_DAYS = 183
 
-    const targetPrefixSet = new Set();
-    const targetPrefixMap = {};
-
-    targetIps.forEach(item => {
-      const prefix = getIpPrefix(item.ip);
-      if (prefix && !isNonTargetCdnPrefix(prefix)) {
-        targetPrefixSet.add(prefix);
-        if (!targetPrefixMap[prefix]) {
-          targetPrefixMap[prefix] = item.name;
-        }
-      }
-    });
-
-    const savedIndexStr = scriptProperties.getProperty("LAST_PROCESSED_IP_INDEX");
-    let startIndex = savedIndexStr ? parseInt(savedIndexStr, 10) : 0;
-    if (isNaN(startIndex) || startIndex >= targetIps.length) {
-      startIndex = 0;
-    }
-
-    Logger.log(`[開始] 監視対象 IP 数: ${targetIps.length} 件 (再開位置: ${startIndex + 1}件目から)`);
-
-    let targetSheet = spreadsheet.getSheetByName("新着ドメイン") || spreadsheet.insertSheet("新着ドメイン");
-    let otherSheet = spreadsheet.getSheetByName("検証用出力") || spreadsheet.insertSheet("検証用出力");
-
-    const getRealLastRow = (sheet) => {
-      const lastRow = sheet.getLastRow();
-      if (lastRow === 0) return 0;
-      const aValues = sheet.getRange(1, 1, lastRow, 1).getValues();
-      for (let i = aValues.length - 1; i >= 0; i--) {
-        if (aValues[i][0] !== "" && aValues[i][0] !== null && aValues[i][0] !== undefined) {
-          return i + 1;
-        }
-      }
-      return 0;
-    };
-
-    const existingTargetDomains = getExistingDomainsNormalized(targetSheet, getRealLastRow(targetSheet));
-    const existingOtherDomains = getExistingDomainsNormalized(otherSheet, getRealLastRow(otherSheet));
-
-    let totalAddedTarget = 0;
-    let totalAddedOther = 0;
-    let isInterrupted = false;
-
-    const searchedPrefixes = new Set();
-    const TIME_LIMIT_MS = 240000; // 4分（240秒）で安全停止
-
-    for (let i = startIndex; i < targetIps.length; i++) {
-      if (new Date().getTime() - startTime > TIME_LIMIT_MS) {
-        Logger.log(`[安全一時停止] 4分経過のため中断。次回は ${i + 1} 件目の IP から再開します。`);
-        scriptProperties.setProperty("LAST_PROCESSED_IP_INDEX", i.toString());
-        isInterrupted = true;
-        break;
-      }
-
-      const item = targetIps[i];
-      const targetIp = item.ip;
-      if (!targetIp) continue;
-
-      const targetPrefix = getIpPrefix(targetIp);
-      if (!targetPrefix || searchedPrefixes.has(targetPrefix)) continue;
-      searchedPrefixes.add(targetPrefix);
-
-      // 1. Cloudflare等の共用CDN帯域は新規HP特定不可・タイムアウト原因のため即除外
-      if (isNonTargetCdnPrefix(targetPrefix)) {
-        Logger.log(`[自動除外: 共用CDN帯域] ${targetPrefix}.0/24 (${item.name}) はテレアポリスト対象外のためスキップ`);
-        continue;
-      }
-
-      // 2. 過去に3回連続で有効HPが0件だった不毛IPは自動除外
-      if ((zeroHitStats[targetPrefix] || 0) >= MAX_CONSECUTIVE_ZERO) {
-        Logger.log(`[自動除外: 取得実績なし] ${targetPrefix}.0/24 (${item.name}) は有効HPが取得できないIPのためスキップ`);
-        continue;
-      }
-
-      Logger.log(`[処理中 ${i + 1}/${targetIps.length}] サブネット範囲: ${targetPrefix}.0/24 (${item.name})...`);
-
-      const candidates = fetchRecentDomainsDeepSearchByPrefix(targetPrefix, 7, startTime, TIME_LIMIT_MS);
-      if (candidates.length === 0) {
-        // 候補自体が0件の場合もカウント加算
-        zeroHitStats[targetPrefix] = (zeroHitStats[targetPrefix] || 0) + 1;
-        continue;
-      }
-
-      const uninspectedCandidates = [];
-      const currentBatchKeys = new Set();
-
-      candidates.forEach(c => {
-        const normKey = normalizeDomainKey(c.domain);
-        if (!normKey) return;
-        if (!existingTargetDomains.has(normKey) && !existingOtherDomains.has(normKey) && !currentBatchKeys.has(normKey)) {
-          currentBatchKeys.add(normKey);
-          uninspectedCandidates.push(c);
-        }
-      });
-
-      if (uninspectedCandidates.length === 0) continue;
-
-      const cappedCandidates = uninspectedCandidates.slice(0, 150);
-
-      // A. 並列DNS名前解決
-      const domainIpMap = resolveDomainIpsParallel(cappedCandidates.map(c => c.domain), startTime, TIME_LIMIT_MS);
-
-      // B. IP振り分け
-      const toValidateTarget = [];
-      const toValidateOther = [];
-
-      cappedCandidates.forEach(candidate => {
-        const resolvedIp = domainIpMap[candidate.domain] || targetIp;
-        const resolvedPrefix = getIpPrefix(resolvedIp);
-
-        if (resolvedPrefix && targetPrefixSet.has(resolvedPrefix)) {
-          toValidateTarget.push({
-            candidate: candidate,
-            resolvedIp: resolvedIp,
-            label: targetPrefixMap[resolvedPrefix] || item.name
-          });
-        } else {
-          toValidateOther.push({
-            candidate: candidate,
-            resolvedIp: resolvedIp
-          });
-        }
-      });
-
-      // C. 厳格検証（SSL警告・海外・ブログ除外）
-      const targetNewRows = [];
-      const otherNewRows = [];
-
-      if (toValidateTarget.length > 0 && (new Date().getTime() - startTime <= TIME_LIMIT_MS)) {
-        const liveStatus = validateSitesSafelyParallel(toValidateTarget.map(item => item.candidate.domain), startTime, TIME_LIMIT_MS);
-        toValidateTarget.forEach((item, idx) => {
-          if (liveStatus[idx] === true) {
-            const normKey = normalizeDomainKey(item.candidate.domain);
-            if (!existingTargetDomains.has(normKey)) {
-              targetNewRows.push([item.candidate.domain, `${item.resolvedIp} (${item.label})`, item.candidate.date || "-", false, false]);
-              existingTargetDomains.add(normKey);
-            }
-          }
-        });
-      }
-
-      if (toValidateOther.length > 0 && (new Date().getTime() - startTime <= TIME_LIMIT_MS)) {
-        const liveStatusOther = validateSitesSafelyParallel(toValidateOther.map(item => item.candidate.domain), startTime, TIME_LIMIT_MS);
-        toValidateOther.forEach((item, idx) => {
-          if (liveStatusOther[idx] === true) {
-            const normKey = normalizeDomainKey(item.candidate.domain);
-            if (!existingOtherDomains.has(normKey)) {
-              otherNewRows.push([item.candidate.domain, item.resolvedIp, item.candidate.date || "-", false, false]);
-              existingOtherDomains.add(normKey);
-            }
-          }
-        });
-      }
-
-      // D. 取得実績の学習更新（1件でも取れたらリセット、0件ならカウント加算）
-      if (targetNewRows.length > 0) {
-        zeroHitStats[targetPrefix] = 0; // 有効IPとして維持
-        appendRowsToSheet(targetSheet, targetNewRows, getRealLastRow(targetSheet));
-        totalAddedTarget += targetNewRows.length;
-        Logger.log(`   └ [新着ドメインシート] +${targetNewRows.length} 件追記`);
-      } else {
-        // 検証完了したのに有効HPが0件だった場合
-        if (new Date().getTime() - startTime <= TIME_LIMIT_MS) {
-          zeroHitStats[targetPrefix] = (zeroHitStats[targetPrefix] || 0) + 1;
-          Logger.log(`   └ 有効HP 0件 (連続0件カウント: ${zeroHitStats[targetPrefix]}/${MAX_CONSECUTIVE_ZERO})`);
-        }
-      }
-
-      if (otherNewRows.length > 0) {
-        appendRowsToSheet(otherSheet, otherNewRows, getRealLastRow(otherSheet));
-        totalAddedOther += otherNewRows.length;
-        Logger.log(`   └ [検証用出力シート] +${otherNewRows.length} 件追記`);
-      }
-
-      // 4分超過時の安全中断（必ず次のIPへ進めて無限ループ防止）
-      if (new Date().getTime() - startTime > TIME_LIMIT_MS) {
-        const nextIdx = (i + 1 < targetIps.length) ? i + 1 : 0;
-        Logger.log(`[安全一時停止] サブネット処理完了時点で4分経過。次回は ${nextIdx + 1} 件目から再開します。`);
-        if (nextIdx === 0) {
-          scriptProperties.deleteProperty("LAST_PROCESSED_IP_INDEX");
-        } else {
-          scriptProperties.setProperty("LAST_PROCESSED_IP_INDEX", nextIdx.toString());
-        }
-        isInterrupted = true;
-        break;
-      }
-
-      Utilities.sleep(200);
-    }
-
-    // 学習した不毛IP統計を保存
-    scriptProperties.setProperty("IP_ZERO_HIT_STATS", JSON.stringify(zeroHitStats));
-
-    if (!isInterrupted) {
-      scriptProperties.deleteProperty("LAST_PROCESSED_IP_INDEX");
-      Logger.log(`[リセット] 全 IP の検証が完了したため、次回は1件目から実行します。`);
-    }
-
-    updateFilterRange(targetSheet, getRealLastRow(targetSheet));
-    updateFilterRange(otherSheet, getRealLastRow(otherSheet));
-
-    Logger.log(`【完了】本回結果 | 新着ドメイン: ${totalAddedTarget} 件 | 検証用出力: ${totalAddedOther} 件`);
-
-  } finally {
-    scriptProperties.deleteProperty("IS_RUNNING_SINCE");
-    lock.releaseLock();
-  }
+OPERATOR_START_OFFSET = {
+    "google": 0,
+    "cloudflare": 3,
+    "sectigo": 6,
+    "letsencrypt": 9
 }
 
-/**
- * テレアポリスト（新規HP）が取得できない共用CDN・プロキシ帯域（Cloudflare等）を判定
- */
-function isNonTargetCdnPrefix(prefix) {
-  if (!prefix) return true;
-  const parts = prefix.split('.').map(Number);
-  if (parts.length !== 3) return true;
-  const [a, b] = parts;
-
-  // Cloudflare 代表的IPv4帯域（162.158-159 / 104.16-31 / 172.64-71 / 188.114 / 190.93 / 197.234 / 198.41）
-  if (a === 162 && (b === 158 || b === 159)) return true;
-  if (a === 104 && (b >= 16 && b <= 31)) return true;
-  if (a === 172 && (b >= 64 && b <= 71)) return true;
-  if (a === 188 && b === 114) return true;
-  if (a === 190 && b === 93) return true;
-  if (a === 197 && b === 234) return true;
-  if (a === 198 && b === 41) return true;
-
-  // Fastly / Akamai / CloudFront 等の海外共用エッジ帯域
-  if (a === 151 && b === 101) return true; // Fastly
-  if (a === 23 && (b >= 32 && b <= 67)) return true; // Akamai
-
-  return false;
+VALID_JP_PREFECTURES = {
+    "北海道", "青森県", "岩手県", "宮城県", "秋田県", "山形県", "福島県",
+    "茨城県", "栃木県", "群馬県", "埼玉県", "千葉県", "東京都", "神奈川県",
+    "新潟県", "富山県", "石川県", "福井県", "山梨県", "長野県", "岐阜県",
+    "静岡県", "愛知県", "三重県", "滋賀県", "京都府", "大阪府", "兵庫県",
+    "奈良県", "和歌山県", "鳥取県", "島根県", "岡山県", "広島県", "山口県",
+    "徳島県", "香川県", "愛媛県", "高知県", "福岡県", "佐賀県", "長崎県",
+    "熊本県", "大分県", "宮崎県", "鹿児島県", "沖縄県"
 }
 
-/**
- * 共通・厳格検証エンジン（バッチ単位の時間監視付き）
- */
-function validateSitesSafelyParallel(domains, overallStartTime, maxTimeMs) {
-  const results = new Array(domains.length).fill(false);
-  const BATCH_SIZE = 15;
-  const blogDomainPattern = /(^|\.)(blog|diary|note|ameblo|hatenablog|hatenadiary|livedoor|fc2|seesaa|jugem|cocolog-nifty|goo\.ne\.jp|rakuten\.co\.jp|exblog|wordpress\.com|blogspot\.com|tumblr\.com|wixsite\.com)(\.|$)/i;
+EXCLUDED_TLDS = {
+    "cn", "ru", "br", "de", "uk", "fr", "it", "es", "nl", "pl", "in", "kr", "tw", "vn",
+    "id", "th", "au", "ca", "se", "ch", "tr", "ir", "ua", "za", "mx", "ar", "cl", "pe",
+    "co.uk", "com.au", "com.br", "com.cn", "com.tw", "co.kr", "co.in", "co.id", "co.za",
+    "cz", "hu", "ro", "bg", "gr", "pt", "be", "at", "dk", "fi", "no", "ie", "il", "sa",
+    "ae", "eg", "ng", "ke", "pk", "bd", "ph", "my", "sg", "hk", "nz", "kz", "by", "uz",
+    "tk", "ml", "ga", "cf", "gq", "top", "loan", "win", "bid", "stream", "download",
+    "gdn", "racing", "review", "party", "date", "faith", "accountant", "science",
+    "cricket", "webcam", "trade", "men", "kim", "icu", "buzz", "cyou", "cfd", "sbs",
+    "rest", "monster", "xyz", "club"
+}
 
-  for (let i = 0; i < domains.length; i += BATCH_SIZE) {
-    if (overallStartTime && maxTimeMs && (new Date().getTime() - overallStartTime > maxTimeMs)) {
-      break;
+EXCLUDED_PLATFORM_PATTERN = re.compile(
+    r"(^|\.)("
+    r"ameblo\.jp|amebaownd\.com|hatenablog\.com|hatenadiary\.jp|livedoor\.jp|fc2\.com|seesaa\.net|jugem\.jp|"
+    r"cocolog-nifty\.com|goo\.ne\.jp|exblog\.jp|wordpress\.com|blogspot\.com|tumblr\.com|"
+    r"wixsite\.com|peraichi\.com|jimdofree\.com|jimdosite\.com|weebly\.com|strikingly\.com|"
+    r"canva\.site|studio\.site|myportfolio\.com|webnode\.jp|crayonsite\.net|"
+    r"rakuten\.co\.jp|stores\.jp|thebase\.in|base\.shop|myshopify\.com|makeshop\.jp|shop-pro\.jp|"
+    r"xsrv\.jp|sakura\.ne\.jp|lolipop\.jp|heteml\.net|coreserver\.jp|starfree\.jp|wp\.xdomain\.jp"
+    r")$",
+    re.IGNORECASE
+)
+
+EXCLUDED_SUBDOMAIN_PREFIX = re.compile(
+    r"^(mail|webmail|smtp|pop|pop3|imap|mx|mx1|mx2|ns|ns1|ns2|dns|ftp|sftp|vpn|remote|rdp|"
+    r"autodiscover|cpanel|whm|plesk|webdisk|api|cdn|static|assets|img|images|media|status)\.",
+    re.IGNORECASE
+)
+
+DEMO_DOMAIN_PATTERN = re.compile(r"(^|[\-\.])(demo|mock|sample|staging|stg|sandbox)([\-\.]|$)", re.IGNORECASE)
+
+COMPETITOR_DETAIL_PATTERN = re.compile(
+    r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
+    r"SNS運用|SNSマーケティング|SEO対策|Webマーケティング|インターネット広告|デジタルマーケティング|"
+    r"システム開発|アプリ開発|ソフトウェア開発|SaaS|クラウドサービス|Webメディア|情報メディア|ポータルサイト|"
+    r"個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック)",
+    re.IGNORECASE
+)
+
+FALLBACK_LOGS = {
+    "google": [
+        ("google_argon2026h2", "https://ct.googleapis.com/logs/us1/argon2026h2/ct/v1/"),
+        ("google_xenon2026h2", "https://ct.googleapis.com/logs/eu1/xenon2026h2/ct/v1/")
+    ],
+    "cloudflare": [
+        ("cloudflare_nimbus2026", "https://ct.cloudflare.com/logs/nimbus2026/ct/v1/")
+    ],
+    "sectigo": [
+        ("sectigo_sabre2026h2", "https://sabre2026h2.ct.sectigo.com/ct/v1/")
+    ],
+    "letsencrypt": [
+        ("letsencrypt_oak2026h2", "https://oak.ct.letsencrypt.org/2026h2/ct/v1/")
+    ]
+}
+
+HIGH_PRIORITY_LINK = re.compile(r"(company|about|overview|profile|law|tokushoho|contact|inquiry|corporate|gaiyou|会社概要|企業情報|法人概要|特定商取引|お問い合わせ)", re.IGNORECASE)
+MID_PRIORITY_LINK = re.compile(r"(shop|store|salon|clinic|access|office|history|店舗|医院|サロン|アクセス|事務所|沿革)", re.IGNORECASE)
+JP_PHONE_REGEX = re.compile(r"(?:0\d{1,4}[\-\s]?\d{1,4}[\-\s]?\d{3,4}|0120[\-\s]?\d{3}[\-\s]?\d{3}|0800[\-\s]?\d{3}[\-\s]?\d{4})")
+
+def resolve_available_gemini_models() -> list[str]:
+    preferred_order = [
+        "gemini-3.1-flash-lite",
+        "gemini-3.1-flash",
+        "gemini-3.0-flash",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+        "gemini-2.5-flash",
+        "gemini-flash-latest"
+    ]
+    available = []
+    try:
+        for m in client.models.list():
+            name = (getattr(m, "name", "") or "").replace("models/", "")
+            methods = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if "flash" in name.lower() and (not methods or "generateContent" in methods):
+                if "embedding" not in name.lower() and "image" not in name.lower() and "audio" not in name.lower():
+                    available.append(name)
+    except Exception as e:
+        print(f"[{TARGET_OPERATOR}] モデル一覧取得スキップ: {e}")
+
+    ordered = [p for p in preferred_order if p in available]
+    for a in available:
+        if a not in ordered:
+            ordered.append(a)
+    return ordered if ordered else ["gemini-3.1-flash-lite", "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+
+def normalize_domain(domain: str) -> str:
+    d = domain.strip().lower()
+    d = re.sub(r"^https?://", "", d).split("/")[0].split(":")[0]
+    d = re.sub(r"^(\*\.)+", "", d)
+    d = re.sub(r"^www\.", "", d)
+    return d
+
+def is_valid_business_domain(domain: str) -> bool:
+    if EXCLUDED_PLATFORM_PATTERN.search(domain):
+        return False
+    if EXCLUDED_SUBDOMAIN_PREFIX.search(domain):
+        return False
+    if DEMO_DOMAIN_PATTERN.search(domain):
+        return False
+
+    parts = domain.split(".")
+    if len(parts) < 2 or len(parts) > 4:
+        return False
+
+    tld = parts[-1]
+    two_part_tld = f"{parts[-2]}.{parts[-1]}"
+    if tld in EXCLUDED_TLDS or two_part_tld in EXCLUDED_TLDS:
+        return False
+
+    return True
+
+def get_ip_prefix(ip: str) -> str:
+    parts = ip.strip().split(".")
+    return f"{parts[0]}.{parts[1]}.{parts[2]}" if len(parts) == 4 else ""
+
+def is_valid_jp_phone(phone_str: str) -> bool:
+    if not phone_str:
+        return False
+    cleaned = re.sub(r"[^0-9]", "", phone_str)
+    if cleaned.startswith("81") and len(cleaned) >= 11:
+        cleaned = "0" + cleaned[2:]
+    return cleaned.startswith("0") and len(cleaned) in (10, 11)
+
+async def check_domain_rdap_status(session: aiohttp.ClientSession, domain: str, cutoff_dt: datetime.datetime, rdap_sem: asyncio.Semaphore) -> tuple[bool, str]:
+    parts = domain.split(".")
+    if parts[-1] == "jp":
+        return True, "WHOIS作成日: 不明(.jp)"
+    root_domain = ".".join(parts[-2:]) if len(parts) >= 2 else domain
+
+    async with rdap_sem:
+        await asyncio.sleep(0.35)
+        try:
+            async with session.get(f"https://rdap.org/domain/{root_domain}", timeout=4, allow_redirects=True) as resp:
+                if resp.status != 200:
+                    return True, "WHOIS作成日: 不明"
+                data = await resp.json()
+                for ev in data.get("events", []):
+                    if ev.get("eventAction") == "registration" and ev.get("eventDate"):
+                        reg_str = ev["eventDate"].replace("Z", "+00:00")
+                        reg_dt = datetime.datetime.fromisoformat(reg_str)
+                        if reg_dt.tzinfo is None:
+                            reg_dt = reg_dt.replace(tzinfo=datetime.timezone.utc)
+                        date_only = reg_dt.strftime("%Y-%m-%d")
+                        if len(parts) == 2 and reg_dt < cutoff_dt:
+                            return False, f"WHOIS作成日: {date_only} (半年超)"
+                        return True, f"WHOIS作成日: {date_only}"
+        except Exception:
+            pass
+    return True, "WHOIS作成日: 不明"
+
+async def resolve_all_active_ct_logs(session: aiohttp.ClientSession, operator_key: str) -> list[tuple[str, str]]:
+    found_logs = []
+    match_name = "let's encrypt" if operator_key == "letsencrypt" else operator_key
+    try:
+        async with session.get("https://www.gstatic.com/ct/log_list/v3/log_list.json", timeout=10) as resp:
+            if resp.status == 200:
+                data = await resp.json()
+                now = datetime.datetime.now(datetime.timezone.utc)
+                for op in data.get("operators", []):
+                    op_name = op.get("name", "").lower()
+                    if match_name not in op_name:
+                        continue
+                    for log in op.get("logs", []):
+                        if "usable" not in log.get("state", {}):
+                            continue
+                        ti = log.get("temporal_interval", {})
+                        start_s = ti.get("start_inclusive")
+                        end_s = ti.get("end_exclusive")
+                        if start_s and end_s:
+                            s_dt = datetime.datetime.fromisoformat(start_s.replace("Z", "+00:00"))
+                            e_dt = datetime.datetime.fromisoformat(end_s.replace("Z", "+00:00"))
+                            if s_dt <= now < e_dt:
+                                url = log["url"].rstrip("/") + "/"
+                                url_hash = hashlib.sha256(url.encode("utf-8")).hexdigest()[:12]
+                                found_logs.append((f"{operator_key}_{url_hash}", f"{url}ct/v1/"))
+    except Exception:
+        pass
+    return found_logs if found_logs else FALLBACK_LOGS.get(operator_key, [])
+
+def parse_domains_from_ct_entry(entry: dict, cutoff_dt: datetime.datetime) -> list[str]:
+    try:
+        leaf_bytes = base64.b64decode(entry["leaf_input"])
+        entry_type = int.from_bytes(leaf_bytes[10:12], "big")
+        if entry_type == 0:
+            cert_len = int.from_bytes(leaf_bytes[12:15], "big")
+            cert_der = leaf_bytes[15:15 + cert_len]
+        elif entry_type == 1:
+            extra_bytes = base64.b64decode(entry["extra_data"])
+            cert_len = int.from_bytes(extra_bytes[0:3], "big")
+            cert_der = extra_bytes[3:3 + cert_len]
+        else:
+            return []
+
+        cert = x509.load_der_x509_certificate(cert_der)
+        if cert.not_valid_before_utc < cutoff_dt:
+            return []
+
+        domains = set()
+        try:
+            ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+            for name in ext.value.get_values_for_type(x509.DNSName):
+                domains.add(name)
+        except x509.ExtensionNotFound:
+            for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
+                domains.add(attr.value)
+
+        valid_domains = []
+        for raw_d in domains:
+            d = normalize_domain(raw_d)
+            if d and is_valid_business_domain(d):
+                valid_domains.append(d)
+
+        return valid_domains
+    except Exception:
+        return []
+
+async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, base_url: str, last_idx: int | None, budget: int, cert_cutoff_dt: datetime.datetime, existing_domains: set[str]) -> tuple[int, set[str]]:
+    async with session.get(f"{base_url}get-sth", timeout=10) as sth_resp:
+        sth = await sth_resp.json()
+        tree_size = sth["tree_size"]
+
+    if last_idx is None:
+        current_idx = max(0, tree_size - INITIAL_LOOKBACK_ENTRIES)
+    else:
+        current_idx = int(last_idx)
+
+    if current_idx >= tree_size or budget <= 0:
+        return current_idx, set()
+
+    target_end = min(tree_size - 1, current_idx + budget - 1)
+    print(f"[{log_key}] 差分取得: {current_idx} -> {target_end} (最新: {tree_size})")
+
+    extracted = set()
+    while current_idx <= target_end:
+        req_end = min(target_end, current_idx + 255)
+        url = f"{base_url}get-entries?start={current_idx}&end={req_end}"
+        success = False
+
+        for attempt in range(3):
+            try:
+                async with session.get(url, timeout=12) as resp:
+                    if resp.status == 200:
+                        data = await resp.json()
+                        entries = data.get("entries", [])
+                        if not entries:
+                            return current_idx, extracted
+
+                        for entry in entries:
+                            for d in parse_domains_from_ct_entry(entry, cert_cutoff_dt):
+                                if d not in existing_domains:
+                                    extracted.add(d)
+
+                        current_idx += len(entries)
+                        success = True
+                        break
+                    elif resp.status == 429:
+                        await asyncio.sleep(2 * (attempt + 1))
+                    else:
+                        await asyncio.sleep(1)
+            except Exception:
+                await asyncio.sleep(1)
+
+        if not success:
+            break
+
+    return current_idx, extracted
+
+async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str, str], list[str]]:
+    loop = asyncio.get_running_loop()
+    resolver = aiodns.DNSResolver(nameservers=["8.8.8.8", "1.1.1.1"], timeout=1.8, loop=loop)
+    dns_fn = getattr(resolver, "query_dns", resolver.query)
+    sem = asyncio.Semaphore(DNS_CONCURRENCY)
+    ip_map = {}
+    unresolved_candidates = []
+
+    async def lookup(domain: str):
+        async with sem:
+            resolved = False
+            for host in (domain, f"www.{domain}"):
+                try:
+                    res = await dns_fn(host, "A")
+                    if res:
+                        first = res[0]
+                        ip = getattr(first, "host", None) or getattr(getattr(first, "data", None), "host", None)
+                        if ip:
+                            ip_map[domain] = ip
+                            resolved = True
+                            break
+                except Exception:
+                    pass
+                try:
+                    infos = await asyncio.wait_for(
+                        loop.getaddrinfo(host, None, family=socket.AF_INET), timeout=1.8
+                    )
+                    if infos:
+                        ip_map[domain] = infos[0][4][0]
+                        resolved = True
+                        break
+                except Exception:
+                    pass
+
+            if not resolved and domain.endswith(".jp"):
+                unresolved_candidates.append(domain)
+
+    await asyncio.gather(*(lookup(d) for d in domains))
+    return ip_map, unresolved_candidates
+
+def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> set[str]:
+    tels = set()
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if href.lower().startswith("tel:"):
+            raw_tel = re.sub(r"^\+81\-?", "0", href[4:].strip())
+            num = re.sub(r"[^0-9\-]", "", raw_tel)
+            if is_valid_jp_phone(num):
+                tels.add(num)
+    for img in soup.find_all("img", alt=True):
+        alt_txt = img["alt"].strip()
+        for m in JP_PHONE_REGEX.findall(alt_txt):
+            norm = re.sub(r"\s+", "-", m.strip())
+            if is_valid_jp_phone(norm):
+                tels.add(norm)
+    for m in JP_PHONE_REGEX.findall(plain_text):
+        norm = re.sub(r"\s+", "-", m.strip())
+        if is_valid_jp_phone(norm):
+            tels.add(norm)
+    return tels
+
+def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: str, seen_urls: set[str]) -> list[str]:
+    high_links = []
+    mid_links = []
+    for a in soup.find_all("a", href=True):
+        href = a["href"].strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        text = a.get_text(strip=True)
+        full_sub = urljoin(current_url, href).split("#")[0]
+        if full_sub in seen_urls or full_sub.rstrip("/") in seen_urls:
+            continue
+        if urlparse(full_sub).netloc != root_netloc:
+            continue
+
+        if HIGH_PRIORITY_LINK.search(href) or HIGH_PRIORITY_LINK.search(text):
+            seen_urls.add(full_sub)
+            high_links.append(full_sub)
+        elif MID_PRIORITY_LINK.search(href) or MID_PRIORITY_LINK.search(text):
+            seen_urls.add(full_sub)
+            mid_links.append(full_sub)
+    return high_links + mid_links
+
+async def fetch_site_full_text(session: aiohttp.ClientSession, domain: str) -> str:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
+        "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
     }
+    base_url = f"https://{domain}"
+    try:
+        async with session.get(base_url, headers=headers, timeout=6, allow_redirects=True, ssl=False) as resp:
+            if resp.status < 200 or resp.status >= 300:
+                return ""
+            final_url = str(resp.url)
+            raw_bytes = await resp.read()
+    except Exception:
+        return ""
 
-    const chunk = domains.slice(i, i + BATCH_SIZE);
-    const validIndices = [];
-    const requests = [];
+    if not raw_bytes or len(raw_bytes) < 250:
+        return ""
 
-    chunk.forEach((d, idx) => {
-      if (!blogDomainPattern.test(d)) {
-        validIndices.push(i + idx);
-        requests.push({
-          url: `https://${d}`,
-          method: "get",
-          muteHttpExceptions: true,
-          followRedirects: false,
-          validateHttpsCertificates: true,
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
-            "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
-          }
-        });
-      }
-    });
+    soup = BeautifulSoup(raw_bytes, "html.parser")
 
-    if (requests.length === 0) continue;
+    meta_refresh = soup.find("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)})
+    if meta_refresh and meta_refresh.get("content"):
+        m = re.search(r"url\s*=\s*['\"]?([^'\">\s]+)", meta_refresh["content"], re.I)
+        if m:
+            redirect_target = urljoin(final_url, m.group(1).strip())
+            try:
+                async with session.get(redirect_target, headers=headers, timeout=5, allow_redirects=True, ssl=False) as r_resp:
+                    if 200 <= r_resp.status < 300:
+                        final_url = str(r_resp.url)
+                        raw_bytes = await r_resp.read()
+                        soup = BeautifulSoup(raw_bytes, "html.parser")
+            except Exception:
+                pass
 
-    let responses = [];
-    try {
-      responses = UrlFetchApp.fetchAll(requests);
-    } catch (e) {
-      responses = requests.map(req => {
-        if (overallStartTime && maxTimeMs && (new Date().getTime() - overallStartTime > maxTimeMs)) return null;
-        try {
-          return UrlFetchApp.fetch(req.url, req);
-        } catch (innerErr) {
-          return null;
+    html_tag = soup.find("html")
+    if html_tag and html_tag.get("lang"):
+        lang_val = html_tag["lang"].strip().lower()
+        if lang_val and not lang_val.startswith("ja"):
+            return ""
+
+    final_netloc = urlparse(final_url).netloc
+    seen_urls = {final_url, final_url.rstrip("/")}
+    level2_urls = collect_priority_links(soup, final_url, final_netloc, seen_urls)[:3]
+
+    def extract_head_and_footer(s_obj: BeautifulSoup) -> str:
+        for tag in s_obj(["script", "style", "noscript", "svg"]):
+            tag.decompose()
+        full_str = re.sub(r"\s+", " ", s_obj.get_text(separator=" ", strip=True))
+        if len(full_str) <= 2800:
+            return full_str
+        return f"{full_str[:1800]} ... {full_str[-1000:]}"
+
+    tel_numbers = extract_tel_candidates(soup, soup.get_text(" ", strip=True))
+    top_text = extract_head_and_footer(soup)
+    kana_count = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", top_text))
+    if kana_count < 30:
+        return ""
+
+    combined_text = f"【トップページ】\n{top_text}"
+    level3_candidates = []
+
+    for sub_url in level2_urls:
+        try:
+            async with session.get(sub_url, headers=headers, timeout=5, ssl=False) as sub_resp:
+                if sub_resp.status == 200:
+                    sub_bytes = await sub_resp.read()
+                    sub_soup = BeautifulSoup(sub_bytes, "html.parser")
+                    tel_numbers.update(extract_tel_candidates(sub_soup, sub_soup.get_text(" ", strip=True)))
+                    level3_candidates.extend(collect_priority_links(sub_soup, sub_url, final_netloc, seen_urls))
+                    combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1400]}"
+        except Exception:
+            pass
+
+    has_cap_or_emp = ("資本金" in combined_text) or ("従業員" in combined_text)
+    if level3_candidates and (not tel_numbers or not has_cap_or_emp):
+        for l3_url in level3_candidates[:2]:
+            try:
+                async with session.get(l3_url, headers=headers, timeout=5, ssl=False) as l3_resp:
+                    if l3_resp.status == 200:
+                        l3_bytes = await l3_resp.read()
+                        l3_soup = BeautifulSoup(l3_bytes, "html.parser")
+                        tel_numbers.update(extract_tel_candidates(l3_soup, l3_soup.get_text(" ", strip=True)))
+                        combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:1200]}"
+            except Exception:
+                pass
+
+    if not tel_numbers:
+        base_root = f"{urlparse(final_url).scheme}://{final_netloc}"
+        for fallback_path in ("/company", "/about", "/contact", "/law", "/corporate"):
+            cand_url = f"{base_root}{fallback_path}"
+            if cand_url in seen_urls:
+                continue
+            seen_urls.add(cand_url)
+            try:
+                async with session.get(cand_url, headers=headers, timeout=4, ssl=False) as fb_resp:
+                    if fb_resp.status == 200:
+                        fb_bytes = await fb_resp.read()
+                        fb_soup = BeautifulSoup(fb_bytes, "html.parser")
+                        found = extract_tel_candidates(fb_soup, fb_soup.get_text(" ", strip=True))
+                        if found:
+                            tel_numbers.update(found)
+                            combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:1000]}"
+                            break
+            except Exception:
+                pass
+
+    if tel_numbers:
+        combined_text += f"\n【検出電話番号候補】: {', '.join(sorted(tel_numbers))}"
+    return combined_text[:6200]
+
+async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> list[dict]:
+    sites_block = ""
+    for idx, item in enumerate(site_items):
+        sites_block += f"\n--- サイトID: {idx} | ドメイン: {item['domain']} ---\n{item['text']}\n"
+
+    prompt = f"""
+あなたは日本のWebサイト調査アナリストです。本日は {today_str} です。
+以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
+
+【重要方針：取りこぼし防止・目視確認優先】
+- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「公開直後で住所や社名テキストがまだ少ない事業サイト」も落とさず `true` にして通過させてください。
+- 以下の明確な除外対象だけを `false` にしてください：
+  1. Web制作会社・ホームページ制作・システム開発・アプリ開発・SNS運用代行・SEO/Webマーケティング会社
+  2. 個人ブログ・個人ポートフォリオ・ポータルサイト・ニュースメディア
+  3. 海外企業の英語サイト・上場大企業・官公庁・ECモール内ページ
+
+【各フィールドの判定・抽出基準】
+- id: 入力のサイトID
+- is_japan_business: 上記の明確な除外対象に該当しなければ true（中小企業・店舗・クリニック・士業・個人事業主・新規LPなど）。
+- is_newly_launched: 「明らかな既存サイト」でなければ原則 true にすること。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に掲載されている場合のみ false** とする。
+- company_name: 日本の会社名・屋号・店舗名・医院名（ロゴ画像のみでテキスト不明なら ""）
+- prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。不明なら ""）
+- address: 都道府県以降の日本の住所（不明なら ""）
+- phone: 日本の代表・問い合わせ電話番号（0から始まるハイフンあり形式、FAX除外。不明なら ""）
+- major_industry: 大業種（以下から最も近いものを1つ選択: "建設・不動産", "医療・福祉", "美容・ヘルスケア", "飲食・宿泊", "小売・EC", "IT・Web・通信", "士業・コンサルティング", "製造・メーカー", "教育・スクール", "運輸・物流", "サービス・その他"。不明なら ""）
+- industry_detail: 具体的な業種詳細（例: "内装リフォーム業", "歯科クリニック", "美容室・ヘアサロン", "税理士事務所" など簡潔に記載。不明なら ""）
+- capital: 資本金（会社概要等に記載があれば "1,000万円" のように記載。記載がなければ ""）
+- employees: 従業員数（会社概要等に記載があれば "15名" のように記載。記載がなければ ""）
+
+【分析対象サイト一覧】
+{sites_block}
+"""
+    model_idx = 0
+    for attempt in range(len(candidate_models) + 2):
+        model_name = candidate_models[min(model_idx, len(candidate_models) - 1)]
+        try:
+            response = await asyncio.to_thread(
+                client.models.generate_content,
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(
+                    response_mime_type="application/json",
+                    response_schema=list[SiteAnalysisResult]
+                )
+            )
+            res_json = json.loads(response.text)
+            return res_json if isinstance(res_json, list) else []
+        except Exception as e:
+            err_str = str(e)
+            short_err = err_str.splitlines()[0][:140]
+            if "404" in err_str or "RESOURCE_EXHAUSTED" in err_str or "PerDay" in err_str:
+                model_idx += 1
+                wait_sec = 2
+            else:
+                wait_sec = 10
+            print(f"[{TARGET_OPERATOR}] Gemini切替/リトライ ({attempt + 1}, model={model_name}): {short_err}")
+            await asyncio.sleep(wait_sec)
+            if model_idx >= len(candidate_models):
+                break
+    return []
+
+async def main():
+    job_start_ts = time.monotonic()
+    offset = OPERATOR_START_OFFSET.get(TARGET_OPERATOR, 0)
+    if offset > 0:
+        await asyncio.sleep(offset)
+
+    candidate_models = resolve_available_gemini_models()
+    print(f"[{TARGET_OPERATOR}] 利用可能Geminiモデル候補: {candidate_models[:4]}")
+
+    now_utc = datetime.datetime.now(datetime.timezone.utc)
+    cert_cutoff_dt = now_utc - datetime.timedelta(days=90)
+    rdap_cutoff_dt = now_utc - datetime.timedelta(days=DOMAIN_AGE_LIMIT_DAYS)
+    today_jst = (now_utc + datetime.timedelta(hours=9)).strftime("%Y-%m-%d")
+
+    async with aiohttp.ClientSession() as session:
+        config = None
+        for attempt in range(3):
+            try:
+                async with session.get(f"{GAS_WEBAPP_URL}?action=get_config", timeout=30) as resp:
+                    if resp.status == 200:
+                        config = await resp.json()
+                        break
+            except Exception:
+                await asyncio.sleep(3 * (attempt + 1))
+
+        if not config or config.get("status") != "ok":
+            print("GASからの設定取得に失敗しました。")
+            return
+
+        ip_list = config.get("ips", [])
+        existing_domains = set(config.get("existing_domains", []))
+        ct_state = config.get("ct_state", {})
+        pending_domains = set(config.get("pending_domains", []))
+
+        target_prefix_map = {}
+        for item in ip_list:
+            prefix = get_ip_prefix(item["ip"])
+            if prefix and prefix not in target_prefix_map:
+                target_prefix_map[prefix] = item["name"]
+
+        if not target_prefix_map:
+            print("対象IPリストが空です。")
+            return
+
+        active_logs = await resolve_all_active_ct_logs(session, TARGET_OPERATOR)
+        per_log_budget = max(MIN_ENTRIES_PER_LOG, MAX_TOTAL_ENTRIES_PER_JOB // max(1, len(active_logs)))
+
+        candidate_domains = set()
+        if TARGET_OPERATOR == "google":
+            for pd in pending_domains:
+                if pd not in existing_domains:
+                    candidate_domains.add(pd)
+
+        log_updates = {}
+        for log_key, base_url in active_logs:
+            try:
+                next_idx, domains = await fetch_ct_log_dynamic(
+                    session, log_key, base_url, ct_state.get(log_key), per_log_budget, cert_cutoff_dt, existing_domains
+                )
+                log_updates[log_key] = next_idx
+                candidate_domains.update(domains)
+            except Exception as e:
+                print(f"[{log_key}] ログ取得スキップ: {e}")
+
+        print(f"[{TARGET_OPERATOR}] フィルタ通過・DNS照会対象ドメイン数: {len(candidate_domains)}")
+
+        matched_targets = []
+        unmatched_jp_pool = []
+        unmatched_other_pool = []
+        new_pending = []
+        resolved_pending = []
+
+        if candidate_domains:
+            ip_map, unresolved_jp = await resolve_domains_with_retry_queue(list(candidate_domains))
+            new_pending = [d for d in unresolved_jp if d not in pending_domains]
+            resolved_pending = [d for d in ip_map.keys() if d in pending_domains]
+
+            for domain, resolved_ip in ip_map.items():
+                prefix = get_ip_prefix(resolved_ip)
+                if prefix in target_prefix_map:
+                    matched_targets.append({
+                        "domain": domain,
+                        "ip": resolved_ip,
+                        "label": target_prefix_map[prefix],
+                        "is_matched_ip": True
+                    })
+                else:
+                    entry_obj = {
+                        "domain": domain,
+                        "ip": resolved_ip,
+                        "label": "指定外",
+                        "is_matched_ip": False
+                    }
+                    if domain.endswith(".jp"):
+                        unmatched_jp_pool.append(entry_obj)
+                    else:
+                        unmatched_other_pool.append(entry_obj)
+
+        # 全件を調査対象に回す（IP帯足切り・件数上限なし）
+        unmatched_targets = unmatched_jp_pool + unmatched_other_pool
+        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外全件調査: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, その他: {len(unmatched_other_pool)}) / 新規保留: {len(new_pending)} 件")
+
+        all_targets = matched_targets + unmatched_targets
+        html_sem = asyncio.Semaphore(80)
+        rdap_sem = asyncio.Semaphore(3)
+        valid_sites = []
+
+        async def gather_site(target: dict):
+            if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC - 120:
+                return
+            async with html_sem:
+                text = await fetch_site_full_text(session, target["domain"])
+                if text:
+                    valid_sites.append({**target, "text": text})
+
+        await asyncio.gather(*(gather_site(t) for t in all_targets))
+        print(f"[{TARGET_OPERATOR}] 日本語HTML有効サイト数: {len(valid_sites)}")
+
+        new_rows = []
+        unmatched_rows = []
+        drop_stats = {"ai_false": 0, "competitor": 0, "rdap_old": 0}
+
+        for i in range(0, len(valid_sites), 10):
+            if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC:
+                print(f"[{TARGET_OPERATOR}] セーフティタイマー到達のため安全に切り上げてGASへ保存します。")
+                break
+
+            batch = valid_sites[i:i + 10]
+            ai_results = await analyze_batch_with_gemini(batch, today_jst, candidate_models)
+            res_map = {r.get("id"): r for r in ai_results if isinstance(r, dict)}
+
+            for idx, item in enumerate(batch):
+                ai_res = res_map.get(idx)
+                if not ai_res:
+                    continue
+                if ai_res.get("is_japan_business") is not True or ai_res.get("is_newly_launched") is not True:
+                    drop_stats["ai_false"] += 1
+                    continue
+
+                company_name = str(ai_res.get("company_name", "")).strip()
+                pref = str(ai_res.get("prefecture", "")).strip()
+                major_ind = str(ai_res.get("major_industry", "")).strip()
+                detail_ind = str(ai_res.get("industry_detail", "")).strip()
+                phone = str(ai_res.get("phone", "")).strip()
+
+                if pref and pref not in VALID_JP_PREFECTURES:
+                    pref = ""
+                if major_ind == "IT・Web・通信" or COMPETITOR_DETAIL_PATTERN.search(detail_ind):
+                    drop_stats["competitor"] += 1
+                    continue
+
+                is_fresh, _ = await check_domain_rdap_status(session, item["domain"], rdap_cutoff_dt, rdap_sem)
+                if not is_fresh:
+                    drop_stats["rdap_old"] += 1
+                    continue
+
+                if phone and not is_valid_jp_phone(phone):
+                    phone = ""
+
+                row_data = [
+                    item["domain"],
+                    f"{item['ip']} ({item['label']})",
+                    today_jst,
+                    company_name,
+                    pref,
+                    ai_res.get("address", ""),
+                    phone,
+                    major_ind,
+                    detail_ind,
+                    ai_res.get("capital", ""),
+                    ai_res.get("employees", ""),
+                    False,
+                    False
+                ]
+
+                if item["is_matched_ip"]:
+                    new_rows.append(row_data)
+                else:
+                    unmatched_rows.append(row_data)
+
+            if i + 10 < len(valid_sites):
+                await asyncio.sleep(2.0)
+
+        print(f"[{TARGET_OPERATOR}] 判定内訳 -> 通過: {len(new_rows) + len(unmatched_rows)} 件 / AI除外: {drop_stats['ai_false']} 件 / 同業除外: {drop_stats['competitor']} 件 / RDAP半年超: {drop_stats['rdap_old']} 件")
+
+        payload = {
+            "log_updates": log_updates,
+            "add_pending": new_pending[:500],
+            "remove_pending": resolved_pending,
+            "rows": new_rows,
+            "unmatched_rows": unmatched_rows
         }
-      });
-    }
 
-    const redirectRequests = [];
-    const redirectTargetIndices = [];
+        for attempt in range(5):
+            try:
+                async with session.post(GAS_WEBAPP_URL, json=payload, timeout=30) as post_resp:
+                    res_data = await post_resp.json()
+                    if res_data.get("status") == "ok":
+                        print(f"[{TARGET_OPERATOR}] GAS送信完了（新着: {res_data.get('added', 0)} 件 / 指定外: {res_data.get('added_unmatched', 0)} 件）")
+                        break
+                    print(f"[{TARGET_OPERATOR}] GASロック待機リトライ ({attempt + 1}/5): {res_data}")
+            except Exception as e:
+                print(f"[{TARGET_OPERATOR}] GAS送信リトライ ({attempt + 1}/5): {e}")
+            await asyncio.sleep(5 * (attempt + 1))
 
-    responses.forEach((res, idx) => {
-      const originalIndex = validIndices[idx];
-      if (!res) return;
-
-      const code = res.getResponseCode();
-
-      if (code >= 300 && code < 400) {
-        const headers = res.getAllHeaders();
-        const location = headers["Location"] || headers["location"] || "";
-
-        if (/^http:\/\//i.test(location)) {
-          return;
-        }
-
-        if (/^https:\/\//i.test(location)) {
-          redirectTargetIndices.push(originalIndex);
-          redirectRequests.push({
-            url: location,
-            method: "get",
-            muteHttpExceptions: true,
-            followRedirects: true,
-            validateHttpsCertificates: true,
-            headers: {
-              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
-              "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
-            }
-          });
-        }
-        return;
-      }
-
-      if (code >= 200 && code < 300) {
-        if (isStrictCorporateJapaneseSite(res)) {
-          results[originalIndex] = true;
-        }
-      }
-    });
-
-    if (redirectRequests.length > 0 && (!overallStartTime || !maxTimeMs || (new Date().getTime() - overallStartTime <= maxTimeMs))) {
-      let redResponses = [];
-      try {
-        redResponses = UrlFetchApp.fetchAll(redirectRequests);
-      } catch (e) {
-        redResponses = redirectRequests.map(req => {
-          if (overallStartTime && maxTimeMs && (new Date().getTime() - overallStartTime > maxTimeMs)) return null;
-          try {
-            return UrlFetchApp.fetch(req.url, req);
-          } catch (innerErr) {
-            return null;
-          }
-        });
-      }
-
-      redResponses.forEach((res, k) => {
-        const origIdx = redirectTargetIndices[k];
-        if (isStrictCorporateJapaneseSite(res)) {
-          results[origIdx] = true;
-        }
-      });
-    }
-  }
-  return results;
-}
-
-/**
- * HTML解析（海外サイト・ブログ・エラーページを厳格除外）
- */
-function isStrictCorporateJapaneseSite(response) {
-  if (!response) return false;
-
-  try {
-    const code = response.getResponseCode();
-    if (code < 200 || code >= 300) return false;
-
-    const html = response.getContentText();
-    if (!html || html.length < 300) return false;
-
-    const htmlLangMatch = html.match(/<html[^>]*\blang=["']?([a-zA-Z-]+)["']?/i);
-    if (htmlLangMatch) {
-      const lang = htmlLangMatch[1].toLowerCase();
-      if (!lang.startsWith("ja")) {
-        return false;
-      }
-    }
-
-    const visibleText = html
-      .replace(/<!--[\s\S]*?-->/g, "")
-      .replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
-      .replace(/<style\b[^<]*(?:(?!<\/style>)<[^<]*)*<\/style>/gi, "")
-      .replace(/<noscript\b[^<]*(?:(?!<\/noscript>)<[^<]*)*<\/noscript>/gi, "")
-      .replace(/<[^>]+>/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-
-    if (visibleText.length < 120) return false;
-
-    // レンタルサーバー初期ページ・工事中・ドメインパーキング除外
-    if (/(このドメインは|初期ページ|準備中です|Coming Soon|Under Construction|Index of \/|Apache2|Welcome to nginx|さくらのレンタルサーバ|エックスサーバー|ロリポップ|お名前\.com)/i.test(visibleText) && visibleText.length < 400) {
-      return false;
-    }
-
-    const kanaMatches = visibleText.match(/[\u3040-\u309F\u30A0-\u30FF]/g);
-    const kanaCount = kanaMatches ? kanaMatches.length : 0;
-    if (kanaCount < 80) return false;
-
-    const jaAllMatches = visibleText.match(/[\u3040-\u309F\u30A0-\u30FF\u4E00-\u9FAF]/g);
-    const jaAllCount = jaAllMatches ? jaAllMatches.length : 0;
-    if ((jaAllCount / visibleText.length) < 0.20) return false;
-
-    const corporateWords = /(会社概要|事業内容|店舗情報|アクセス|営業時間|企業情報|サービス紹介|代表挨拶|特定商取引法|法人番号|資本金|代表取締役)/;
-    const hasCorporateSignal = corporateWords.test(visibleText);
-
-    let blogScore = 0;
-    if (/(この記事を書いた人|プロフィール|最近の投稿|最新の記事|アーカイブ|月別アーカイブ|タグクラウド|コメントを残す|関連記事|シェアする|目次|次の記事|前の記事|カテゴリー一覧)/.test(visibleText)) {
-      blogScore += 2;
-    }
-    if (/og:type["']\s*content=["']article["']/i.test(html)) {
-      blogScore += 2;
-    }
-    if (/(wp-block-post|entry-content|post-meta|blog-post|hentry|author-info)/i.test(html)) {
-      blogScore += 1;
-    }
-    const articleTagCount = (html.match(/<article\b/gi) || []).length;
-    if (articleTagCount >= 3 && !hasCorporateSignal) {
-      blogScore += 2;
-    }
-
-    if (!hasCorporateSignal && blogScore >= 2) {
-      return false;
-    }
-
-    return true;
-  } catch (e) {
-    return false;
-  }
-}
-
-function normalizeDomainKey(domainStr) {
-  if (!domainStr) return "";
-  let clean = domainStr.toString().trim().toLowerCase();
-  clean = clean.replace(/^https?:\/\//, '');
-  clean = clean.split('/')[0];
-  clean = clean.split(':')[0];
-  clean = clean.replace(/^www\./, '');
-  return clean;
-}
-
-function getExistingDomainsNormalized(sheet, realLastRow) {
-  const existing = new Set();
-  if (realLastRow > 1) {
-    const values = sheet.getRange(2, 1, realLastRow - 1, 1).getValues();
-    values.forEach(row => {
-      const key = normalizeDomainKey(row[0]);
-      if (key) existing.add(key);
-    });
-  }
-  return existing;
-}
-
-function resolveDomainIpsParallel(domains, overallStartTime, maxTimeMs) {
-  const ipMap = {};
-  const BATCH_SIZE = 25;
-
-  for (let i = 0; i < domains.length; i += BATCH_SIZE) {
-    if (overallStartTime && maxTimeMs && (new Date().getTime() - overallStartTime > maxTimeMs)) {
-      break;
-    }
-
-    const chunk = domains.slice(i, i + BATCH_SIZE);
-    const requests = chunk.map(d => ({
-      url: `https://dns.google/resolve?name=${encodeURIComponent(d)}&type=A`,
-      method: "get",
-      muteHttpExceptions: true
-    }));
-
-    try {
-      const responses = UrlFetchApp.fetchAll(requests);
-      responses.forEach((res, idx) => {
-        const domain = chunk[idx];
-        if (res && res.getResponseCode() === 200) {
-          try {
-            const json = JSON.parse(res.getContentText());
-            const answers = json.Answer || [];
-            for (const ans of answers) {
-              if (ans.type === 1) {
-                ipMap[domain] = ans.data;
-                break;
-              }
-            }
-          } catch (e) {}
-        }
-      });
-    } catch (e) {}
-  }
-  return ipMap;
-}
-
-function getIpPrefix(ip) {
-  if (!ip) return null;
-  const parts = ip.trim().split('.');
-  if (parts.length === 4) {
-    return `${parts[0]}.${parts[1]}.${parts[2]}`;
-  }
-  return null;
-}
-
-function appendRowsToSheet(sheet, newRows, currentRealLastRow) {
-  if (currentRealLastRow === 0) {
-    sheet.appendRow(["ドメイン名", "IPアドレス (識別名)", "日付", "閲覧済", "当たり"]);
-    sheet.getRange(1, 1, 1, 5).setFontWeight("bold");
-  }
-
-  const startRow = (currentRealLastRow === 0 ? 1 : currentRealLastRow) + 1;
-  sheet.getRange(startRow, 1, newRows.length, newRows[0].length).setValues(newRows);
-  sheet.getRange(startRow, 4, newRows.length, 2).insertCheckboxes();
-}
-
-function fetchRecentDomainsDeepSearchByPrefix(prefix, daysLimit, overallStartTime, maxTimeMs) {
-  const domainList = [];
-  const queryStr = `ip:"${prefix}.0/24"`;
-  const now = new Date().getTime();
-  const limitTime = now - (daysLimit * 24 * 60 * 60 * 1000);
-
-  let searchAfter = null;
-  let pageCount = 0;
-  const maxPages = 3;
-
-  while (pageCount < maxPages) {
-    if (new Date().getTime() - overallStartTime > maxTimeMs) break;
-
-    let targetUrl = `https://urlscan.io/api/v1/search/?q=${encodeURIComponent(queryStr)}&size=100`;
-    if (searchAfter) targetUrl += `&search_after=${encodeURIComponent(searchAfter)}`;
-
-    const options = {
-      "method": "get",
-      "headers": { 
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36"
-      },
-      "muteHttpExceptions": true
-    };
-
-    try {
-      const response = UrlFetchApp.fetch(targetUrl, options);
-      if (response.getResponseCode() !== 200) break;
-
-      const json = JSON.parse(response.getContentText());
-      const results = json.results || [];
-      if (results.length === 0) break;
-
-      results.forEach(res => {
-        const page = res.page || {};
-        const task = res.task || {};
-        const domainName = page.domain || task.domain;
-        const timeStr = task.time || res.indexedAt;
-
-        if (domainName && /^([a-z0-9-]+\.)+[a-z]{2,}$/i.test(domainName)) {
-          if (timeStr) {
-            const d = new Date(timeStr);
-            const timeEpoch = d.getTime();
-            if (!isNaN(timeEpoch) && timeEpoch >= limitTime) {
-              domainList.push({ 
-                domain: domainName.trim(), 
-                date: formatISOStyle(d) 
-              });
-            }
-          }
-        }
-      });
-
-      if (json.has_more && results.length > 0) {
-        const lastResult = results[results.length - 1];
-        if (lastResult.sort && Array.isArray(lastResult.sort)) {
-          searchAfter = lastResult.sort.join(',');
-        } else break;
-      } else break;
-
-      pageCount++;
-      Utilities.sleep(500);
-    } catch (e) {
-      break;
-    }
-  }
-
-  return domainList;
-}
-
-function updateFilterRange(sheet, finalLastRow) {
-  if (finalLastRow > 0) {
-    sheet.autoResizeColumns(1, 5);
-    const currentFilter = sheet.getFilter();
-    const criteriaMap = {};
-
-    if (currentFilter) {
-      for (let col = 1; col <= 5; col++) {
-        const criteria = currentFilter.getColumnFilterCriteria(col);
-        if (criteria) criteriaMap[col] = criteria;
-      }
-      currentFilter.remove();
-    }
-
-    const newFilter = sheet.getRange(1, 1, finalLastRow, 5).createFilter();
-    Object.keys(criteriaMap).forEach(colStr => {
-      const col = parseInt(colStr, 10);
-      newFilter.setColumnFilterCriteria(col, criteriaMap[col]);
-    });
-  }
-}
-
-function getTargetIpList(spreadsheet) {
-  let configSheet = spreadsheet.getSheetByName("設定");
-  if (!configSheet) return [];
-  const lastRow = configSheet.getLastRow();
-  if (lastRow < 2) return [];
-
-  const rows = configSheet.getRange(2, 1, lastRow - 1, 2).getValues();
-  const ipList = [];
-
-  rows.forEach(row => {
-    const label = row[0] ? row[0].toString().trim() : "";
-    const ip = row[1] ? row[1].toString().trim() : "";
-
-    if (ip && /^(\d{1,3}\.){3}\d{1,3}$/.test(ip)) {
-      ipList.push({ ip: ip, name: label || ip });
-    }
-  });
-
-  return ipList;
-}
-
-function formatISOStyle(date) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  return `${y}-${m}-${d}`;
-}
+if __name__ == "__main__":
+    asyncio.run(main())
