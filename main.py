@@ -42,7 +42,7 @@ MIN_ENTRIES_PER_LOG = 60000
 INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 150
 JOB_SOFT_TIMEOUT_SEC = 660
-DOMAIN_AGE_LIMIT_DAYS = 365  # ゆるめ設定：1年（365日）超の明らかに古い既存ドメインのみ除外
+DOMAIN_AGE_LIMIT_DAYS = 365
 
 OPERATOR_START_OFFSET = {
     "google": 0,
@@ -202,9 +202,12 @@ def _query_jprs_whois_sync(root_domain: str) -> str:
             chunks.append(data)
     return b"".join(chunks).decode("utf-8", errors="ignore")
 
-async def check_domain_age_status(session: aiohttp.ClientSession, domain: str, cutoff_dt: datetime.datetime, rdap_sem: asyncio.Semaphore) -> tuple[bool, str]:
+async def check_domain_age_status(session: aiohttp.ClientSession, domain: str, cutoff_dt: datetime.datetime, rdap_sem: asyncio.Semaphore, is_matched_ip: bool) -> tuple[bool, str]:
+    # 指定IP一致時はドメイン年数チェックを免除（設立数年目の企業やリニューアル案件も確実に通す）
+    if is_matched_ip:
+        return True, "指定IP一致(年数免除)"
+
     parts = domain.split(".")
-    # サブドメイン（制作会社のテストドメイン等）は親ドメインが古くても常に通過させる
     if len(parts) > 2:
         return True, "サブドメイン通過"
 
@@ -424,6 +427,35 @@ def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> set[str]:
             tels.add(norm)
     return tels
 
+def extract_meta_info(soup: BeautifulSoup) -> str:
+    meta_parts = []
+    title_tag = soup.find("title")
+    if title_tag:
+        t = title_tag.get_text(" ", strip=True)
+        if t:
+            meta_parts.append(f"タイトル: {t}")
+
+    meta_keys = {
+        "description": "概要",
+        "og:title": "OGタイトル",
+        "og:site_name": "サイト名",
+        "og:description": "OG概要",
+        "twitter:title": "Xタイトル",
+        "twitter:description": "X概要"
+    }
+    for m in soup.find_all("meta"):
+        key = (m.get("name") or m.get("property") or "").strip().lower()
+        content = (m.get("content") or "").strip()
+        if key in meta_keys and content:
+            meta_parts.append(f"{meta_keys[key]}: {content}")
+
+    for script in soup.find_all("script", type="application/ld+json"):
+        raw_ld = (script.string or "").strip()
+        if raw_ld and len(raw_ld) <= 2000:
+            meta_parts.append(f"構造化データ: {raw_ld}")
+
+    return " / ".join(meta_parts)
+
 def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: str, seen_urls: set[str]) -> list[str]:
     high_links = []
     mid_links = []
@@ -447,13 +479,6 @@ def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: s
     return high_links + mid_links
 
 async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str]:
-    """
-    戻り値: (state, payload_or_reason, page_title)
-    state:
-      - "ok": 本公開済み日本語サイト（AI判定対象）
-      - "prelaunch": 指定IP一致の公開前サイト（Basic認証中・準備中・制作途中）
-      - "skip": 対象外
-    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
@@ -505,6 +530,9 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         if lang_val and not lang_val.startswith("ja"):
             return "skip", "", ""
 
+    # JS描画サイト（React/Next.js等）でも社名・事業内容が取れるようメタタグ・OGP・JSON-LDを先に抽出
+    meta_summary = extract_meta_info(soup)
+
     final_netloc = urlparse(final_url).netloc
     seen_urls = {final_url, final_url.rstrip("/")}
     level2_urls = collect_priority_links(soup, final_url, final_netloc, seen_urls)[:3]
@@ -519,19 +547,19 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 
     tel_numbers = extract_tel_candidates(soup, soup.get_text(" ", strip=True))
     top_text = extract_head_and_footer(soup)
-    kana_count = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", top_text))
+    eval_text = f"{meta_summary} {top_text}"
+    kana_count = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", eval_text))
 
-    # 指定IP一致の場合、準備中ワードや文字数不足（作成途中）は「公開前」シートへ振り分け
     if is_matched_ip:
-        if PRELAUNCH_TEXT_PATTERN.search(top_text) or PRELAUNCH_TEXT_PATTERN.search(page_title):
+        if PRELAUNCH_TEXT_PATTERN.search(eval_text):
             return "prelaunch", "公開準備中ページ", page_title
-        if kana_count < 30:
+        if kana_count < 25:
             return "prelaunch", "作成途中/文字少ページ", page_title
 
-    if kana_count < 30:
+    if kana_count < 25:
         return "skip", "", ""
 
-    combined_text = f"【トップページ】\n{top_text}"
+    combined_text = f"【メタ情報・OGP】\n{meta_summary}\n【トップページ】\n{top_text}" if meta_summary else f"【トップページ】\n{top_text}"
     level3_candidates = []
 
     for sub_url in level2_urls:
@@ -581,7 +609,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 
     if tel_numbers:
         combined_text += f"\n【検出電話番号候補】: {', '.join(sorted(tel_numbers))}"
-    return "ok", combined_text[:6200], page_title
+    return "ok", combined_text[:6500], page_title
 
 async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> list[dict]:
     sites_block = ""
@@ -593,7 +621,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
 
 【重要方針：取りこぼし防止・ゆるめ判定】
-- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「公開直後で住所や社名テキストがまだ少ない事業サイト」も落とさず `true` にして通過させてください。
+- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「公開直後でメタ情報・OGP中心の事業サイト」も落とさず `true` にして通過させてください。
 - 以下の明確な除外対象だけを `false` にしてください：
   1. Web制作会社・ホームページ制作・システム開発・アプリ開発・SNS運用代行・SEO/Webマーケティング会社
   2. 個人ブログ・個人ポートフォリオ・ポータルサイト・ニュースメディア
@@ -602,7 +630,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
 - is_japan_business: 上記の明確な除外対象に該当しなければ true（中小企業・店舗・クリニック・士業・個人事業主・新規LPなど）。
-- is_newly_launched: ゆるめに判定すること。ブログやお知らせ機能がないサイト・年号記載がないサイト・判断に迷うサイトはすべて true にする。**2024年以前の過去のブログ記事・ニュース・施工実績の日付が明確に複数掲載されている既存サイトのみ false** とする。
+- is_newly_launched: ゆるめに判定すること。**会社概要や沿革にある「設立年月日（例: 2018年設立、平成30年創業）」は古いサイト判定に絶対に使わないこと**（設立から数年経って初めてHPを公開する企業が多いため）。ブログやお知らせ機能がないサイト・年号記載がないサイト・判断に迷うサイトはすべて true にする。**2024年以前の過去のブログ記事・ニュース・施工実績の投稿日付が明確に複数掲載されている既存サイトのみ false** とする。
 - company_name: 日本の会社名・屋号・店舗名・医院名（ロゴ画像のみでテキスト不明なら ""）
 - prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。不明なら ""）
 - address: 都道府県以降の日本の住所（不明なら ""）
@@ -813,7 +841,7 @@ async def main():
                     drop_stats["competitor"] += 1
                     continue
 
-                is_fresh, _ = await check_domain_age_status(session, item["domain"], domain_age_cutoff_dt, rdap_sem)
+                is_fresh, _ = await check_domain_age_status(session, item["domain"], domain_age_cutoff_dt, rdap_sem, item["is_matched_ip"])
                 if not is_fresh:
                     drop_stats["domain_old"] += 1
                     continue
