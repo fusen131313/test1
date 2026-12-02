@@ -42,7 +42,6 @@ MIN_ENTRIES_PER_LOG = 60000
 INITIAL_LOOKBACK_ENTRIES = 100000
 DNS_CONCURRENCY = 150
 JOB_SOFT_TIMEOUT_SEC = 660
-DOMAIN_AGE_LIMIT_DAYS = 365
 
 OPERATOR_START_OFFSET = {
     "google": 0,
@@ -73,12 +72,13 @@ EXCLUDED_TLDS = {
     "rest", "monster", "xyz", "club"
 }
 
+# studio.site は除外から外し、無料ブログ・無料HP作成ツールのみ除外
 EXCLUDED_PLATFORM_PATTERN = re.compile(
     r"(^|\.)("
     r"ameblo\.jp|amebaownd\.com|hatenablog\.com|hatenadiary\.jp|livedoor\.jp|fc2\.com|seesaa\.net|jugem\.jp|"
     r"cocolog-nifty\.com|goo\.ne\.jp|exblog\.jp|wordpress\.com|blogspot\.com|tumblr\.com|"
     r"wixsite\.com|peraichi\.com|jimdofree\.com|jimdosite\.com|weebly\.com|strikingly\.com|"
-    r"canva\.site|studio\.site|myportfolio\.com|webnode\.jp|crayonsite\.net|"
+    r"canva\.site|myportfolio\.com|webnode\.jp|crayonsite\.net|"
     r"rakuten\.co\.jp|stores\.jp|thebase\.in|base\.shop|myshopify\.com|makeshop\.jp|shop-pro\.jp|"
     r"xsrv\.jp|sakura\.ne\.jp|lolipop\.jp|heteml\.net|coreserver\.jp|starfree\.jp|wp\.xdomain\.jp"
     r")$",
@@ -122,8 +122,8 @@ FALLBACK_LOGS = {
     ]
 }
 
-HIGH_PRIORITY_LINK = re.compile(r"(company|about|overview|profile|law|tokushoho|contact|inquiry|corporate|gaiyou|会社概要|企業情報|法人概要|特定商取引|お問い合わせ)", re.IGNORECASE)
-MID_PRIORITY_LINK = re.compile(r"(shop|store|salon|clinic|access|office|history|店舗|医院|サロン|アクセス|事務所|沿革)", re.IGNORECASE)
+HIGH_PRIORITY_LINK = re.compile(r"(company|about|overview|profile|law|tokushoho|contact|inquiry|corporate|gaiyou|kaisya|会社概要|企業情報|法人概要|特定商取引|お問い合わせ)", re.IGNORECASE)
+MID_PRIORITY_LINK = re.compile(r"(shop|store|salon|clinic|access|office|history|service|店舗|医院|サロン|アクセス|事務所|沿革|事業内容)", re.IGNORECASE)
 JP_PHONE_REGEX = re.compile(r"(?:0\d{1,4}[\-\s]?\d{1,4}[\-\s]?\d{3,4}|0120[\-\s]?\d{3}[\-\s]?\d{3}|0800[\-\s]?\d{3}[\-\s]?\d{4})")
 
 def resolve_available_gemini_models() -> list[str]:
@@ -190,64 +190,6 @@ def is_valid_jp_phone(phone_str: str) -> bool:
     if cleaned.startswith("81") and len(cleaned) >= 11:
         cleaned = "0" + cleaned[2:]
     return cleaned.startswith("0") and len(cleaned) in (10, 11)
-
-def _query_jprs_whois_sync(root_domain: str) -> str:
-    with socket.create_connection(("whois.jprs.jp", 43), timeout=4) as s:
-        s.sendall(f"{root_domain}/e\r\n".encode("ascii"))
-        chunks = []
-        while True:
-            data = s.recv(4096)
-            if not data:
-                break
-            chunks.append(data)
-    return b"".join(chunks).decode("utf-8", errors="ignore")
-
-async def check_domain_age_status(session: aiohttp.ClientSession, domain: str, cutoff_dt: datetime.datetime, rdap_sem: asyncio.Semaphore, is_matched_ip: bool) -> tuple[bool, str]:
-    # 指定IP一致時はドメイン年数チェックを免除（設立数年目の企業やリニューアル案件も確実に通す）
-    if is_matched_ip:
-        return True, "指定IP一致(年数免除)"
-
-    parts = domain.split(".")
-    if len(parts) > 2:
-        return True, "サブドメイン通過"
-
-    if parts[-1] == "jp":
-        async with rdap_sem:
-            await asyncio.sleep(0.25)
-            try:
-                raw_whois = await asyncio.wait_for(asyncio.to_thread(_query_jprs_whois_sync, domain), timeout=4.5)
-                m = re.search(r"\[(?:Created on|登録年月日)\]\s*(\d{4})/(\d{2})/(\d{2})", raw_whois)
-                if m:
-                    reg_dt = datetime.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)), tzinfo=datetime.timezone.utc)
-                    date_only = reg_dt.strftime("%Y-%m-%d")
-                    if reg_dt < cutoff_dt:
-                        return False, f"JPRS登録日: {date_only} (1年超)"
-                    return True, f"JPRS登録日: {date_only}"
-            except Exception:
-                pass
-        return True, "JPRS登録日: 不明"
-
-    root_domain = ".".join(parts[-2:]) if len(parts) >= 2 else domain
-    async with rdap_sem:
-        await asyncio.sleep(0.3)
-        try:
-            async with session.get(f"https://rdap.org/domain/{root_domain}", timeout=4, allow_redirects=True) as resp:
-                if resp.status != 200:
-                    return True, "WHOIS作成日: 不明"
-                data = await resp.json()
-                for ev in data.get("events", []):
-                    if ev.get("eventAction") == "registration" and ev.get("eventDate"):
-                        reg_str = ev["eventDate"].replace("Z", "+00:00")
-                        reg_dt = datetime.datetime.fromisoformat(reg_str)
-                        if reg_dt.tzinfo is None:
-                            reg_dt = reg_dt.replace(tzinfo=datetime.timezone.utc)
-                        date_only = reg_dt.strftime("%Y-%m-%d")
-                        if reg_dt < cutoff_dt:
-                            return False, f"WHOIS作成日: {date_only} (1年超)"
-                        return True, f"WHOIS作成日: {date_only}"
-        except Exception:
-            pass
-    return True, "WHOIS作成日: 不明"
 
 async def resolve_all_active_ct_logs(session: aiohttp.ClientSession, operator_key: str) -> list[tuple[str, str]]:
     found_logs = []
@@ -478,28 +420,46 @@ def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: s
             mid_links.append(full_sub)
     return high_links + mid_links
 
+async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, headers: dict) -> tuple[int, str, bytes]:
+    """
+    https://domain -> https://www.domain -> http://domain -> http://www.domain の順でフォールバック取得
+    """
+    candidates = [
+        f"https://{domain}",
+        f"https://www.{domain}",
+        f"http://{domain}",
+        f"http://www.{domain}"
+    ]
+    last_status = 0
+    for url in candidates:
+        try:
+            async with session.get(url, headers=headers, timeout=5, allow_redirects=True, ssl=False) as resp:
+                status = resp.status
+                last_status = status
+                if status in (401, 403):
+                    continue
+                if 200 <= status < 300:
+                    raw_bytes = await resp.read()
+                    if raw_bytes:
+                        return status, str(resp.url), raw_bytes
+        except Exception:
+            continue
+    return last_status, "", b""
+
 async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0 Safari/537.36",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
     }
-    base_url = f"https://{domain}"
-    try:
-        async with session.get(base_url, headers=headers, timeout=6, allow_redirects=True, ssl=False) as resp:
-            status = resp.status
-            if status in (401, 403):
-                if is_matched_ip:
-                    return "prelaunch", f"認証/制限中 (HTTP {status})", ""
-                return "skip", "", ""
-            if status < 200 or status >= 300:
-                return "skip", "", ""
-            final_url = str(resp.url)
-            raw_bytes = await resp.read()
-    except Exception:
+    status, final_url, raw_bytes = await try_fetch_url_sequence(session, domain, headers)
+
+    if status in (401, 403):
+        if is_matched_ip:
+            return "prelaunch", f"認証/制限中 (HTTP {status})", ""
         return "skip", "", ""
 
     if not raw_bytes:
-        if is_matched_ip:
+        if status >= 200 and status < 300 and is_matched_ip:
             return "prelaunch", "空ページ (制作前)", ""
         return "skip", "", ""
 
@@ -530,7 +490,6 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         if lang_val and not lang_val.startswith("ja"):
             return "skip", "", ""
 
-    # JS描画サイト（React/Next.js等）でも社名・事業内容が取れるようメタタグ・OGP・JSON-LDを先に抽出
     meta_summary = extract_meta_info(soup)
 
     final_netloc = urlparse(final_url).netloc
@@ -620,8 +579,8 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 あなたは日本のWebサイト調査アナリストです。本日は {today_str} です。
 以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
 
-【重要方針：取りこぼし防止・ゆるめ判定】
-- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「公開直後でメタ情報・OGP中心の事業サイト」も落とさず `true` にして通過させてください。
+【重要方針：取りこぼし防止・全業種対象】
+- 抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「1ページ完結型のLP」「公開直後でメタ情報・OGP中心の事業サイト」も落とさず `true` にして通過させてください。
 - 以下の明確な除外対象だけを `false` にしてください：
   1. Web制作会社・ホームページ制作・システム開発・アプリ開発・SNS運用代行・SEO/Webマーケティング会社
   2. 個人ブログ・個人ポートフォリオ・ポータルサイト・ニュースメディア
@@ -629,14 +588,14 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
-- is_japan_business: 上記の明確な除外対象に該当しなければ true（中小企業・店舗・クリニック・士業・個人事業主・新規LPなど）。
-- is_newly_launched: ゆるめに判定すること。**会社概要や沿革にある「設立年月日（例: 2018年設立、平成30年創業）」は古いサイト判定に絶対に使わないこと**（設立から数年経って初めてHPを公開する企業が多いため）。ブログやお知らせ機能がないサイト・年号記載がないサイト・判断に迷うサイトはすべて true にする。**2024年以前の過去のブログ記事・ニュース・施工実績の投稿日付が明確に複数掲載されている既存サイトのみ false** とする。
+- is_japan_business: 上記の明確な除外対象に該当しなければ true（業種を問わず、日本国内の中小企業・店舗・クリニック・士業・個人事業主・LPなどすべて）。
+- is_newly_launched: ゆるめに判定すること。**会社概要や沿革にある「設立年月日（例: 2018年設立、平成30年創業）」やドメイン名に含まれる過去年号は古いサイト判定に絶対に使わないこと**（設立から数年経って初めてHPを公開する企業や全面リニューアル案件が多いため）。ブログやお知らせ機能がないサイト・年号記載がないサイト・判断に迷うサイトはすべて true にする。**2024年以前の過去のブログ記事・ニュース・施工実績の投稿日付が明確に複数掲載されている既存サイトのみ false** とする。
 - company_name: 日本の会社名・屋号・店舗名・医院名（ロゴ画像のみでテキスト不明なら ""）
 - prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。不明なら ""）
 - address: 都道府県以降の日本の住所（不明なら ""）
 - phone: 日本の代表・問い合わせ電話番号（0から始まるハイフンあり形式、FAX除外。不明なら ""）
 - major_industry: 大業種（以下から最も近いものを1つ選択: "建設・不動産", "医療・福祉", "美容・ヘルスケア", "飲食・宿泊", "小売・EC", "IT・Web・通信", "士業・コンサルティング", "製造・メーカー", "教育・スクール", "運輸・物流", "サービス・その他"。不明なら ""）
-- industry_detail: 具体的な業種詳細（例: "内装リフォーム業", "歯科クリニック", "美容室・ヘアサロン", "税理士事務所" など簡潔に記載。不明なら ""）
+- industry_detail: 具体的な業種詳細（簡潔に記載。不明なら ""）
 - capital: 資本金（会社概要等に記載があれば "1,000万円" のように記載。記載がなければ ""）
 - employees: 従業員数（会社概要等に記載があれば "15名" のように記載。記載がなければ ""）
 
@@ -683,7 +642,6 @@ async def main():
 
     now_utc = datetime.datetime.now(datetime.timezone.utc)
     cert_cutoff_dt = now_utc - datetime.timedelta(days=90)
-    domain_age_cutoff_dt = now_utc - datetime.timedelta(days=DOMAIN_AGE_LIMIT_DAYS)
     today_jst = (now_utc + datetime.timedelta(hours=9)).strftime("%Y-%m-%d")
 
     async with aiohttp.ClientSession() as session:
@@ -775,7 +733,6 @@ async def main():
 
         all_targets = matched_targets + unmatched_targets
         html_sem = asyncio.Semaphore(80)
-        rdap_sem = asyncio.Semaphore(4)
         valid_sites = []
         prelaunch_rows = []
 
@@ -810,7 +767,7 @@ async def main():
 
         new_rows = []
         unmatched_rows = []
-        drop_stats = {"ai_false": 0, "competitor": 0, "domain_old": 0}
+        drop_stats = {"ai_false": 0, "competitor": 0}
 
         for i in range(0, len(valid_sites), 10):
             if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC:
@@ -841,11 +798,6 @@ async def main():
                     drop_stats["competitor"] += 1
                     continue
 
-                is_fresh, _ = await check_domain_age_status(session, item["domain"], domain_age_cutoff_dt, rdap_sem, item["is_matched_ip"])
-                if not is_fresh:
-                    drop_stats["domain_old"] += 1
-                    continue
-
                 if phone and not is_valid_jp_phone(phone):
                     phone = ""
 
@@ -873,7 +825,7 @@ async def main():
             if i + 10 < len(valid_sites):
                 await asyncio.sleep(2.0)
 
-        print(f"[{TARGET_OPERATOR}] 判定内訳 -> 通過: {len(new_rows) + len(unmatched_rows)} 件 / AI除外: {drop_stats['ai_false']} 件 / 同業除外: {drop_stats['competitor']} 件 / ドメイン1年超: {drop_stats['domain_old']} 件")
+        print(f"[{TARGET_OPERATOR}] 判定内訳 -> 通過: {len(new_rows) + len(unmatched_rows)} 件 / AI除外: {drop_stats['ai_false']} 件 / 同業除外: {drop_stats['competitor']} 件")
 
         payload = {
             "log_updates": log_updates,
