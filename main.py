@@ -51,11 +51,11 @@ JOB_SOFT_TIMEOUT_SEC = 720  # 12分安全枠（15分制限の手前で進捗イ�
 
 OPERATOR_START_OFFSET = {
     "google": 0,
-    "cloudflare": 3,
-    "sectigo": 6,
-    "letsencrypt": 9,
-    "digicert": 12,
-    "other": 15
+    "cloudflare": 6,
+    "sectigo": 12,
+    "letsencrypt": 18,
+    "digicert": 24,
+    "other": 30
 }
 
 VALID_JP_PREFECTURES = {
@@ -467,7 +467,7 @@ async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str
                 except Exception:
                     pass
 
-            if not resolved:
+            if not resolved and domain.endswith(".jp"):
                 unresolved_candidates.append(domain)
 
     await asyncio.gather(*(lookup(d) for d in domains))
