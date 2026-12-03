@@ -350,7 +350,6 @@ def is_candidate_domain(fqdn: str) -> bool:
     key = normalize_host_key(fqdn)
     if key in AGENCY_SELF_DOMAINS:
         return False
-    # 階層が深すぎるシステムサブドメイン除外（例: a.b.c.d.example.com）
     parts = key.split(".")
     if key.endswith(".jp"):
         if len(parts) > 4:
@@ -362,11 +361,6 @@ def is_candidate_domain(fqdn: str) -> bool:
 
 
 def resolve_domain_ips(fqdn: str) -> tuple:
-    """
-    元FQDNでDNS照会し、失敗時はwww.あり/なしを切り替えてリトライ。
-    CNAME経由のAレコードもdnspythonが自動追跡する。
-    戻り値: (resolved_fqdn, [ip_list])
-    """
     alt_fqdn = fqdn[4:] if fqdn.startswith("www.") else f"www.{fqdn}"
     candidates = [fqdn, alt_fqdn]
 
@@ -398,10 +392,6 @@ def resolve_domain_ips(fqdn: str) -> tuple:
 
 
 def match_target_ip(ips: list, exact_ip_map: dict, prefix24_map: dict, is_jp: bool) -> tuple:
-    """
-    1. 完全IP一致を最優先で判定
-    2. 完全一致しない場合、JPドメインに限り/24プレフィックス一致を許容
-    """
     for ip in ips:
         if ip in exact_ip_map:
             return True, ip, exact_ip_map[ip], "exact"
@@ -439,13 +429,8 @@ def decode_html_bytes(raw_bytes: bytes, header_charset: str = "") -> str:
 
 
 def extract_rich_text_from_html(html_text: str, base_url: str) -> tuple:
-    """
-    通常HTML + Next.js(__NEXT_DATA__) / JSON-LD / OGP / メタ情報から本文抽出し、
-    下層ページ(会社概要・特商法等)とmeta refresh先URLも返す。
-    """
     soup = BeautifulSoup(html_text, "html.parser")
 
-    # meta refresh 検出
     meta_redirect = ""
     for meta in soup.find_all("meta"):
         http_equiv = str(meta.get("http-equiv", "")).lower()
@@ -465,7 +450,6 @@ def extract_rich_text_from_html(html_text: str, base_url: str) -> tuple:
             if c:
                 meta_desc += f" {c}"
 
-    # JS描画サイト（STUDIO / Next.js / JSON-LD）用データ抽出
     structured_chunks = []
     for script in soup.find_all("script"):
         s_id = str(script.get("id", ""))
@@ -473,7 +457,6 @@ def extract_rich_text_from_html(html_text: str, base_url: str) -> tuple:
         if s_id == "__NEXT_DATA__" or "json" in s_type:
             raw_json = script.get_text(strip=True)
             if raw_json:
-                # 日本語文字列や法人・住所キーワード部分を抽出
                 jp_tokens = re.findall(
                     r'["\']([^"\']{2,120}(?:株式会社|有限会社|合同会社|〒\d{3}|都|道|府|県|市|区|TEL|電話|事業|サービス|代表)[^"\']{0,120})["\']',
                     raw_json,
@@ -481,7 +464,6 @@ def extract_rich_text_from_html(html_text: str, base_url: str) -> tuple:
                 if jp_tokens:
                     structured_chunks.extend(jp_tokens[:30])
 
-    # 下層リンク抽出（href および data-href）
     sub_links = []
     target_kw = ("company", "about", "corporate", "profile", "overview", "law", "tokushoho", "会社", "概要", "企業", "店舗", "特商")
     for tag in soup.find_all(["a", "button", "div", "li"]):
@@ -510,13 +492,6 @@ def extract_rich_text_from_html(html_text: str, base_url: str) -> tuple:
 
 
 def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
-    """
-    戻り値:
-      status: "published" | "prelaunch" | "skip"
-      reason: str
-      text: str
-      final_host: str
-    """
     timeout = HTTP_TIMEOUT_MATCHED if is_matched_ip else HTTP_TIMEOUT_UNMATCHED
     alt_fqdn = fqdn[4:] if fqdn.startswith("www.") else f"www.{fqdn}"
     urls_to_try = [
@@ -561,7 +536,6 @@ def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
             jp_chars = len(re.findall(r"[ぁ-んァ-ヶ一-龠]", text))
             total_clean_len = len(re.sub(r"\s+", "", text))
 
-            # 準備中・デフォルト画面判定
             if any(kw in lower_text for kw in PRELAUNCH_KEYWORDS) and jp_chars < 120:
                 return {
                     "status": "prelaunch" if is_matched_ip else "skip",
@@ -570,7 +544,6 @@ def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
                     "final_host": fqdn,
                 }
 
-            # 文字数が極端に少ない（空ページ・構築中）
             if total_clean_len < 40 or (jp_chars < 15 and not is_matched_ip):
                 return {
                     "status": "prelaunch" if is_matched_ip else "skip",
@@ -579,7 +552,6 @@ def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
                     "final_host": fqdn,
                 }
 
-            # 実績IP一致でも日本語がほぼ無い場合（海外デフォルト画面等）は公開前へ
             if is_matched_ip and jp_chars < 15:
                 return {
                     "status": "prelaunch",
@@ -588,7 +560,6 @@ def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
                     "final_host": fqdn,
                 }
 
-            # 下層ページ（会社概要など）を最大2ページ追加取得して情報補完
             extra_texts = []
             for sub_u in sub_links[:2]:
                 try:
@@ -618,7 +589,6 @@ def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
         except Exception as e:
             last_reason = f"接続待機中 ({type(e).__name__})"
 
-    # 全URL失敗時：実績IP一致なら絶対に捨てず「公開前」へ送る
     if is_matched_ip:
         return {
             "status": "prelaunch",
@@ -631,16 +601,22 @@ def fetch_site_details(fqdn: str, is_matched_ip: bool) -> dict:
 
 def get_available_gemini_models(client: genai.Client) -> list:
     preferred = [
-        "gemini-2.5-flash-lite",
-        "gemini-2.5-flash",
-        "gemini-2.0-flash-lite",
-        "gemini-2.0-flash",
+        "gemini-3.1-flash-lite",
+        "gemini-3.5-flash",
+        "gemini-3.5-flash-lite",
+        "gemini-omni-flash-preview",
     ]
     try:
         available = []
         for m in client.models.list():
             name = m.name.replace("models/", "")
-            if "flash" in name and "audio" not in name and "image" not in name:
+            if (
+                "flash" in name
+                and "audio" not in name
+                and "image" not in name
+                and "2.0" not in name
+                and "2.5" not in name
+            ):
                 available.append(name)
         ordered = [p for p in preferred if p in available]
         for a in available:
@@ -654,9 +630,6 @@ def get_available_gemini_models(client: genai.Client) -> list:
 
 
 def analyze_batch_with_gemini(client: genai.Client, models: list, batch_items: list) -> tuple:
-    """
-    戻り値: (results_dict, ai_failed_bool)
-    """
     if not batch_items:
         return {}, False
 
@@ -722,7 +695,7 @@ def analyze_batch_with_gemini(client: genai.Client, models: list, batch_items: l
                 log(f"Gemini切替/リトライ ({attempt+1}, model={model_name}): {err_str[:140]}")
                 if "429" in err_str or "RESOURCE_EXHAUSTED" in err_str:
                     time.sleep(4)
-                    break  # 次のモデルへ切替
+                    break
                 time.sleep(2)
 
     return {}, True
@@ -800,7 +773,6 @@ def main():
         except Exception as e:
             log(f"{lkey} STH取得スキップ: {e}")
 
-    # 保留キュー（DNS未解決ドメイン）も今回チェック対象に合流
     all_raw = list(pending_domains) + raw_candidates
     unique_fqdns = {}
     for d in all_raw:
@@ -810,7 +782,6 @@ def main():
         key = normalize_host_key(fqdn)
         if key in existing_keys:
             continue
-        # www.なしを優先しつつ、元FQDNを保持
         if key not in unique_fqdns or (unique_fqdns[key].startswith("www.") and not fqdn.startswith("www.")):
             unique_fqdns[key] = fqdn
 
@@ -823,7 +794,6 @@ def main():
     remove_pending = []
     timed_out_early = False
 
-    # 並列DNS照会
     with ThreadPoolExecutor(max_workers=35) as pool:
         future_map = {pool.submit(resolve_domain_ips, fqdn): fqdn for fqdn in candidate_list}
         for fut in as_completed(future_map):
@@ -855,7 +825,6 @@ def main():
             except Exception:
                 add_pending.append(orig_fqdn)
 
-    # 指定外調査対象は.jp優先で最大600件までWeb確認（実績IP一致は全件無制限でWeb確認）
     unmatched_jp = [x for x in unmatched_targets if x["is_jp"]]
     unmatched_other = [x for x in unmatched_targets if not x["is_jp"]]
     random.shuffle(unmatched_other)
@@ -928,7 +897,6 @@ def main():
 
     log(f"本公開HTML有効: {len(published_items)} 件 / 公開前検出: {len(prelaunch_rows)} 件")
 
-    # Gemini AI解析（25件ずつバッチ処理）
     new_rows = []
     unmatched_rows = []
     ai_failed_any = False
@@ -941,7 +909,6 @@ def main():
         ai_map, failed = analyze_batch_with_gemini(client, models, batch)
         if failed:
             ai_failed_any = True
-            # AI障害時でも実績IP一致ドメインは取りこぼさず「公開前/AI再確認待ち」として救済出力
             for item in batch:
                 if item["is_matched_ip"]:
                     ip_label = f"{item['ip']} ({item['server_name']})"
@@ -972,7 +939,6 @@ def main():
                 ai_excluded += 1
                 continue
             if not keep and item["is_matched_ip"]:
-                # 実績IP一致でAIがfalseにした場合も念のため公開前シートへ退避して取りこぼしゼロにする
                 ip_label = f"{item['ip']} ({item['server_name']})"
                 prelaunch_rows.append(
                     [
@@ -1022,7 +988,6 @@ def main():
 
     log(f"判定内訳 -> 通過: {ai_passed} 件 / 除外・退避: {ai_excluded} 件")
 
-    # 途中タイムアウトまたはAI障害発生時はCTインデックスを進めない（取りこぼし防止）
     final_log_updates = {} if (timed_out_early or ai_failed_any) else proposed_log_updates
     progress_status = (
         "進捗ロック保持（途中打ち切り/AI制限のため次回再試行）"
