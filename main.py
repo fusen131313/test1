@@ -10,6 +10,7 @@ import hashlib
 import asyncio
 import datetime
 import ipaddress
+import unicodedata
 from urllib.parse import urljoin, urlparse
 import aiohttp
 import aiodns
@@ -44,7 +45,7 @@ MAX_TOTAL_ENTRIES_PER_JOB = 1200000
 MIN_ENTRIES_PER_LOG = 150000
 INITIAL_LOOKBACK_ENTRIES = 250000
 DNS_CONCURRENCY = 200
-MAX_UNMATCHED_HTML_PER_JOB = 600
+MAX_UNMATCHED_HTML_PER_JOB = 450
 GEMINI_BATCH_SIZE = 30
 JOB_SOFT_TIMEOUT_SEC = 720  # 12分安全枠（15分制限の手前で進捗インデックスを確実に保存）
 
@@ -79,6 +80,15 @@ EXCLUDED_TLDS = {
     "rest", "monster", "xyz", "club"
 }
 
+# 入り口除外：自治体・官公庁・学校・公的ドメイン
+EXCLUDED_PUBLIC_DOMAIN_PATTERN = re.compile(
+    r"(^|\.)("
+    r"lg\.jp|go\.jp|ac\.jp|ed\.jp|metro\.tokyo\.jp|"
+    r"(?:pref|city|town|vill)\.[a-z0-9\-]+\.jp"
+    r")$",
+    re.IGNORECASE
+)
+
 EXCLUDED_PLATFORM_PATTERN = re.compile(
     r"(^|\.)("
     r"ameblo\.jp|amebaownd\.com|hatenablog\.com|hatenadiary\.jp|livedoor\.jp|fc2\.com|seesaa\.net|jugem\.jp|"
@@ -101,11 +111,23 @@ SPAM_RANDOM_DOMAIN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# ファインズ同業・Webマーケ・制作・開発・広告代理の二重除外パターン
 COMPETITOR_DETAIL_PATTERN = re.compile(
     r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
-    r"SNS運用|SNSマーケティング|SEO対策|Webマーケティング|インターネット広告|デジタルマーケティング|"
-    r"システム開発|アプリ開発|ソフトウェア開発|SaaS|クラウドサービス|Webメディア|情報メディア|ポータルサイト|"
+    r"動画制作|映像制作|動画マーケティング|YouTube運用|TikTok運用|Instagram運用|LINE公式|"
+    r"SNS運用|SNSマーケティング|MEO|Googleマップ集客|SEO対策|Web集客|集客支援|集客代行|"
+    r"Webマーケティング|インターネット広告|デジタルマーケティング|広告代理|リスティング|運用型広告|"
+    r"DX支援|DX推進|ITコンサル|Webコンサル|クリエイティブ制作|"
+    r"システム開発|アプリ開発|ソフトウェア開発|SaaS|クラウドサービス|Webメディア|オウンドメディア|情報メディア|ポータルサイト|"
     r"比較サイト|ランキングサイト|アフィリエイト|個人運営|個人サイト|ポートフォリオ|作品紹介|UIモック)",
+    re.IGNORECASE
+)
+
+# 自治体・官公庁・公的団体・学校の二重除外パターン
+PUBLIC_ORG_PATTERN = re.compile(
+    r"(市役所|区役所|町役場|村役場|県庁|都庁|道庁|府庁|自治体|行政機関|独立行政法人|"
+    r"商工会|商工会議所|観光協会|振興協会|青年会議所|労働組合|協同組合連合会|"
+    r"学校法人|国立大学|公立大学|私立大学|短期大学|専門学校|高等学校|中学校|小学校|幼稚園)",
     re.IGNORECASE
 )
 
@@ -115,7 +137,7 @@ PRELAUNCH_TEXT_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# 指定外（非.jp）の事前絞り込み用：日本国内の実在事業・店舗・法人シグナル（API枠の浪費防止）
+# 指定外サイトの事前絞り込み用：日本国内の実在事業・店舗・法人シグナル（API枠の浪費防止）
 JP_BUSINESS_SIGNAL_PATTERN = re.compile(
     r"(株式会社|有限会社|合同会社|合資会社|医療法人|社会福祉法人|一般社団法人|一般財団法人|NPO法人|"
     r"弁護士|税理士|司法書士|行政書士|社会保険労務士|クリニック|医院|歯科|整骨院|接骨院|薬局|サロン|美容室|"
@@ -223,6 +245,8 @@ def normalize_domain(domain: str) -> str:
     return d
 
 def is_valid_business_domain(domain: str) -> bool:
+    if EXCLUDED_PUBLIC_DOMAIN_PATTERN.search(domain):
+        return False
     if EXCLUDED_PLATFORM_PATTERN.search(domain):
         return False
     if EXCLUDED_SUBDOMAIN_PREFIX.search(domain):
@@ -248,10 +272,20 @@ def get_ip_prefix(ip: str) -> str:
 def is_valid_jp_phone(phone_str: str) -> bool:
     if not phone_str:
         return False
-    cleaned = re.sub(r"[^0-9]", "", phone_str)
+    norm = unicodedata.normalize("NFKC", phone_str)
+    cleaned = re.sub(r"[^0-9]", "", norm)
     if cleaned.startswith("81") and len(cleaned) >= 11:
         cleaned = "0" + cleaned[2:]
     return cleaned.startswith("0") and len(cleaned) in (10, 11)
+
+def normalize_jp_phone(phone_str: str) -> str:
+    if not phone_str:
+        return ""
+    norm = unicodedata.normalize("NFKC", phone_str).strip()
+    norm = re.sub(r"^\+81[\-\s]?", "0", norm)
+    norm = re.sub(r"[‐‑‒–—―ー−]", "-", norm)
+    norm = re.sub(r"\s+", "-", norm)
+    return norm if is_valid_jp_phone(norm) else ""
 
 def classify_operator_bucket(op_name: str) -> str:
     lower = op_name.lower()
@@ -470,19 +504,19 @@ def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> set[str]:
     for a in soup.find_all("a", href=True):
         href = a["href"].strip()
         if href.lower().startswith("tel:"):
-            raw_tel = re.sub(r"^\+81\-?", "0", href[4:].strip())
-            num = re.sub(r"[^0-9\-]", "", raw_tel)
-            if is_valid_jp_phone(num):
-                tels.add(num)
-    for img in soup.find_all("img", alt=True):
-        alt_txt = img["alt"].strip()
-        for m in JP_PHONE_REGEX.findall(alt_txt):
-            norm = re.sub(r"\s+", "-", m.strip())
-            if is_valid_jp_phone(norm):
+            norm = normalize_jp_phone(href[4:].strip())
+            if norm:
                 tels.add(norm)
-    for m in JP_PHONE_REGEX.findall(plain_text):
-        norm = re.sub(r"\s+", "-", m.strip())
-        if is_valid_jp_phone(norm):
+    for img in soup.find_all("img", alt=True):
+        alt_txt = unicodedata.normalize("NFKC", img["alt"].strip())
+        for m in JP_PHONE_REGEX.findall(alt_txt):
+            norm = normalize_jp_phone(m)
+            if norm:
+                tels.add(norm)
+    nfkc_text = unicodedata.normalize("NFKC", plain_text)
+    for m in JP_PHONE_REGEX.findall(nfkc_text):
+        norm = normalize_jp_phone(m)
+        if norm:
             tels.add(norm)
     return tels
 
@@ -581,7 +615,7 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
             last_err = f"接続待機 ({type(e).__name__})"
     return last_status, "", "", last_err
 
-async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str]:
+async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str, set[str]]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
@@ -592,8 +626,8 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     if not html_str:
         if is_matched_ip:
             reason = err_reason if err_reason else (f"HTTP {status}" if status else "接続待機中")
-            return "prelaunch", reason, ""
-        return "skip", "", ""
+            return "prelaunch", reason, "", set()
+        return "skip", "", "", set()
 
     soup = BeautifulSoup(html_str, "html.parser")
     title_tag = soup.find("title")
@@ -621,7 +655,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     if html_tag and html_tag.get("lang"):
         lang_val = html_tag["lang"].strip().lower()
         if lang_val and not lang_val.startswith("ja") and not is_matched_ip:
-            return "skip", "", ""
+            return "skip", "", "", set()
 
     meta_summary = extract_meta_info(soup)
 
@@ -644,12 +678,12 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 
     if is_matched_ip:
         if PRELAUNCH_TEXT_PATTERN.search(eval_text):
-            return "prelaunch", "公開準備中/初期ページ", page_title
+            return "prelaunch", "公開準備中/初期ページ", page_title, tel_numbers
         if kana_count < 25:
-            return "prelaunch", "作成途中/文字少ページ", page_title
+            return "prelaunch", "作成途中/文字少ページ", page_title, tel_numbers
 
     if kana_count < 25:
-        return "skip", "", ""
+        return "skip", "", "", set()
 
     combined_text = f"【メタ情報・OGP】\n{meta_summary}\n【トップページ】\n{top_text}" if meta_summary else f"【トップページ】\n{top_text}"
     level3_candidates = []
@@ -683,7 +717,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 
     if not tel_numbers:
         base_root = f"{urlparse(final_url).scheme}://{final_netloc}"
-        for fallback_path in ("/company", "/about", "/contact", "/law", "/corporate"):
+        for fallback_path in ("/company", "/about", "/contact", "/law", "/tokushoho", "/corporate", "/access"):
             cand_url = f"{base_root}{fallback_path}"
             if cand_url in seen_urls:
                 continue
@@ -702,36 +736,35 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
             except Exception:
                 pass
 
-    # 指定外かつ非.jpドメインは、日本の法人・店舗・電話番号シグナルがない場合（海外サイトや個人ブログ）をAI呼び出し前に除外
-    if not is_matched_ip and not domain.endswith(".jp"):
-        if not tel_numbers and not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
-            return "skip", "", ""
+    # 指定外ドメインはAPI枠節約のため、電話番号＋実在事業シグナルの両方（または明確な事業シグナル）がない趣味・個人サイトを除外
+    if not is_matched_ip:
+        if not tel_numbers or not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
+            return "skip", "", "", set()
 
     if tel_numbers:
         combined_text += f"\n【検出電話番号候補】: {', '.join(sorted(tel_numbers))}"
-    return "ok", combined_text[:4500], page_title
+    return "ok", combined_text[:4500], page_title, tel_numbers
 
 async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> tuple[bool, list[dict]]:
     sites_block = ""
     for idx, item in enumerate(site_items):
-        matched_note = "【制作会社サーバー一致確定】" if item.get("is_matched_ip") else ""
+        matched_note = "【制作会社サーバー一致】" if item.get("is_matched_ip") else ""
         sites_block += f"\n--- サイトID: {idx} | ドメイン: {item['domain']} {matched_note} ---\n{item['text']}\n"
 
     prompt = f"""
-あなたは日本のWebサイト調査アナリストです。本日は {today_str} です。
+あなたは日本のBtoBテレアポ営業リスト作成専門のアナリストです。本日は {today_str} です。
 以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
 
-【重要方針：取りこぼし防止・全業種対象】
-- `【制作会社サーバー一致確定】` が付いているサイトは、制作会社が納品した日本の顧客サイトであることが確定しています。Web制作会社自身の自社サイトや明らかな海外スパムでない限り、情報量が少ないLPや開業直後サイトであっても **必ず `is_japan_business: true` かつ `is_newly_launched: true` にして通過** させてください。
-- それ以外のサイトも抽出漏れを防ぐため、「迷うサイト」「判断材料が少ないサイト」「1ページ完結型のLP」「公開直後でメタ情報・OGP中心の事業サイト」も落とさず `true` にして通過させてください。
-- 以下の明確な除外対象だけを `false` にしてください：
-  1. Web制作会社・ホームページ制作・システム開発・アプリ開発・SNS運用代行・SEO/Webマーケティング会社
-  2. 個人ブログ・個人ポートフォリオ・ポータルサイト・比較ランキングサイト・ニュースメディア
-  3. 海外企業の英語サイト・上場大企業・官公庁・ECモール内ページ
+【最重要目的：HP公開・リニューアル直後の中小企業・店舗の営業リスト抽出】
+- 以下の明確な除外対象に該当する場合は、`【制作会社サーバー一致】` であっても**例外なく `is_japan_business: false`** にしてください：
+  1. **同業他社・競合**：Web制作・ホームページ制作・動画制作・映像制作・MEO対策・SEO対策・SNS運用代行・Web広告代理店・デジタルマーケティング・DX支援・システム/アプリ開発会社
+  2. **公的機関・団体・教育機関**：自治体（市区町村・都道府県）・官公庁・商工会・商工会議所・観光協会・青年会議所・財団法人・学校法人・大学・小中高・幼稚園
+  3. **テレアポ対象外**：上場大企業・大手フランチャイズチェーン・個人ブログ・ニュースメディア・ポータルサイト・比較ランキングサイト・実店舗のないネット通販専用ECサイト・海外企業サイト
+- 上記1〜3に該当しない**日本国内の一般中小企業・店舗・クリニック・医院・サロン・士業・工務店・不動産・飲食店・個人事業主**については、情報量が少ないLPや開業直後サイトであっても**取りこぼさず `is_japan_business: true`** にしてください。
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
-- is_japan_business: 上記の明確な除外対象に該当しなければ true（業種を問わず、日本国内の中小企業・店舗・クリニック・士業・個人事業主・LPなどすべて）。
+- is_japan_business: 上記1〜3の除外対象なら false、一般の中小企業・店舗・クリニック・士業等なら true。
 - is_newly_launched: ゆるめに判定すること。**会社概要や沿革にある「設立年月日（例: 2018年設立、平成30年創業）」やドメイン名に含まれる過去年号は古いサイト判定に絶対に使わないこと**（設立から数年経って初めてHPを公開する企業や全面リニューアル案件が多いため）。ブログやお知らせ機能がないサイト・年号記載がないサイト・判断に迷うサイトはすべて true にする。**2024年以前の過去のブログ記事・ニュース・施工実績の投稿日付が明確に複数掲載されている既存サイトのみ false** とする。
 - company_name: 日本の会社名・屋号・店舗名・医院名（ロゴ画像のみでテキスト不明なら ""）
 - prefecture: 日本の47都道府県名のいずれか（例: "東京都", "福岡県"。住所や市外局番から補完可。不明なら ""）
@@ -806,6 +839,7 @@ async def main():
         existing_domains = set(config.get("existing_domains", []))
         ct_state = config.get("ct_state", {})
         pending_domains = set(config.get("pending_domains", []))
+        prelaunch_candidates = config.get("prelaunch_candidates", [])
 
         target_exact_ip_map = {}
         target_prefix_map = {}
@@ -869,14 +903,16 @@ async def main():
                         "domain": domain,
                         "ip": resolved_ip,
                         "label": matched_label,
-                        "is_matched_ip": True
+                        "is_matched_ip": True,
+                        "from_prelaunch": False
                     })
                 else:
                     entry_obj = {
                         "domain": domain,
                         "ip": resolved_ip,
                         "label": "指定外",
-                        "is_matched_ip": False
+                        "is_matched_ip": False,
+                        "from_prelaunch": False
                     }
                     if domain.endswith(".jp"):
                         unmatched_jp_pool.append(entry_obj)
@@ -885,13 +921,33 @@ async def main():
                     else:
                         unmatched_other_pool.append(entry_obj)
 
+        # 「公開前」シートの再巡回ターゲットを google ジョブで合流（最大150件）
+        recheck_count = 0
+        if TARGET_OPERATOR == "google" and prelaunch_candidates:
+            seen_matched = {t["domain"] for t in matched_targets}
+            for pc in prelaunch_candidates:
+                dom = normalize_domain(str(pc.get("domain", "")))
+                if not dom or dom in seen_matched or not is_valid_business_domain(dom):
+                    continue
+                matched_targets.append({
+                    "domain": dom,
+                    "ip": str(pc.get("ip", "")).strip(),
+                    "label": str(pc.get("label", "指定サーバー")).strip(),
+                    "is_matched_ip": True,
+                    "from_prelaunch": True
+                })
+                seen_matched.add(dom)
+                recheck_count += 1
+
         unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:max(len(unmatched_jp_pool), MAX_UNMATCHED_HTML_PER_JOB)]
-        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 / 指定外調査対象: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, 非JP: {len(unmatched_other_pool)}, 海外ホスティング除外: {skipped_overseas_bulk}) / 新規保留: {len(new_pending)} 件")
+        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 (うち公開前再巡回: {recheck_count} 件) / 指定外調査対象: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, 非JP: {len(unmatched_other_pool)}, 海外ホスティング除外: {skipped_overseas_bulk}) / 新規保留: {len(new_pending)} 件")
 
         all_targets = matched_targets + unmatched_targets
         html_sem = asyncio.Semaphore(100)
         valid_sites = []
         prelaunch_rows = []
+        update_prelaunch_list = []
+        remove_prelaunch_list = []
         html_timed_out = False
 
         async def gather_site(target: dict):
@@ -900,34 +956,41 @@ async def main():
                 html_timed_out = True
                 return
             async with html_sem:
-                state, info_or_text, page_title = await fetch_site_status_and_text(
+                state, info_or_text, page_title, tel_set = await fetch_site_status_and_text(
                     session, target["domain"], target["is_matched_ip"]
                 )
                 if state == "ok":
-                    valid_sites.append({**target, "text": info_or_text})
+                    valid_sites.append({**target, "text": info_or_text, "tel_set": tel_set})
                 elif state == "prelaunch":
-                    prelaunch_rows.append([
-                        target["domain"],
-                        f"{target['ip']} ({target['label']})",
-                        today_jst,
-                        page_title,
-                        "",
-                        "",
-                        "",
-                        "公開前",
-                        info_or_text,
-                        "",
-                        "",
-                        False,
-                        False
-                    ])
+                    if target.get("from_prelaunch"):
+                        update_prelaunch_list.append({
+                            "domain": target["domain"],
+                            "title": page_title,
+                            "reason": info_or_text
+                        })
+                    else:
+                        prelaunch_rows.append([
+                            target["domain"],
+                            f"{target['ip']} ({target['label']})",
+                            today_jst,
+                            page_title,
+                            "",
+                            "",
+                            "",
+                            "公開前",
+                            info_or_text,
+                            "",
+                            "",
+                            False,
+                            False
+                        ])
 
         await asyncio.gather(*(gather_site(t) for t in all_targets))
         print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 / 公開前検出: {len(prelaunch_rows)} 件")
 
         new_rows = []
         unmatched_rows = []
-        drop_stats = {"ai_false": 0, "competitor": 0}
+        drop_stats = {"ai_false": 0, "competitor_or_public": 0, "no_phone_hold": 0}
         ai_failed = html_timed_out
 
         for i in range(0, len(valid_sites), GEMINI_BATCH_SIZE):
@@ -948,7 +1011,7 @@ async def main():
             for idx, item in enumerate(batch):
                 ai_res = res_map.get(idx)
                 if not ai_res:
-                    if item["is_matched_ip"]:
+                    if item["is_matched_ip"] and not item.get("from_prelaunch"):
                         prelaunch_rows.append([
                             item["domain"],
                             f"{item['ip']} ({item['label']})",
@@ -966,56 +1029,66 @@ async def main():
                         ])
                     continue
 
-                if ai_res.get("is_japan_business") is not True or ai_res.get("is_newly_launched") is not True:
-                    drop_stats["ai_false"] += 1
-                    if item["is_matched_ip"]:
-                        prelaunch_rows.append([
-                            item["domain"],
-                            f"{item['ip']} ({item['label']})",
-                            today_jst,
-                            str(ai_res.get("company_name", "")).strip(),
-                            "",
-                            "",
-                            "",
-                            "公開前",
-                            "AI除外判定退避",
-                            "",
-                            "",
-                            False,
-                            False
-                        ])
-                    continue
-
                 company_name = str(ai_res.get("company_name", "")).strip()
                 pref = str(ai_res.get("prefecture", "")).strip()
                 major_ind = str(ai_res.get("major_industry", "")).strip()
                 detail_ind = str(ai_res.get("industry_detail", "")).strip()
-                phone = str(ai_res.get("phone", "")).strip()
+                phone = normalize_jp_phone(str(ai_res.get("phone", "")).strip())
+                if not phone and item.get("tel_set"):
+                    phone = sorted(item["tel_set"])[0]
+
+                # 同業他社・自治体・公的機関・学校は公開前シートにも残さず完全除外
+                is_competitor = (
+                    major_ind == "IT・Web・通信"
+                    or bool(COMPETITOR_DETAIL_PATTERN.search(detail_ind))
+                    or bool(COMPETITOR_DETAIL_PATTERN.search(company_name))
+                )
+                is_public = (
+                    bool(PUBLIC_ORG_PATTERN.search(company_name))
+                    or bool(PUBLIC_ORG_PATTERN.search(detail_ind))
+                )
+                if is_competitor or is_public:
+                    drop_stats["competitor_or_public"] += 1
+                    if item.get("from_prelaunch"):
+                        remove_prelaunch_list.append(item["domain"])
+                    continue
+
+                if ai_res.get("is_japan_business") is not True or ai_res.get("is_newly_launched") is not True:
+                    drop_stats["ai_false"] += 1
+                    if item.get("from_prelaunch"):
+                        remove_prelaunch_list.append(item["domain"])
+                    continue
 
                 if pref and pref not in VALID_JP_PREFECTURES:
                     pref = ""
-                if major_ind == "IT・Web・通信" or COMPETITOR_DETAIL_PATTERN.search(detail_ind):
-                    drop_stats["competitor"] += 1
-                    if item["is_matched_ip"]:
-                        prelaunch_rows.append([
-                            item["domain"],
-                            f"{item['ip']} ({item['label']})",
-                            today_jst,
-                            company_name,
-                            pref,
-                            ai_res.get("address", ""),
-                            phone,
-                            "公開前",
-                            f"同業判定退避({detail_ind})",
-                            "",
-                            "",
-                            False,
-                            False
-                        ])
-                    continue
 
-                if phone and not is_valid_jp_phone(phone):
-                    phone = ""
+                # 電話番号がどうしても取れなかった制作会社一致案件は「公開前（番号未掲載・要確認）」へ振り分け（即架電リストの純度維持）
+                if not phone:
+                    drop_stats["no_phone_hold"] += 1
+                    if item["is_matched_ip"]:
+                        if item.get("from_prelaunch"):
+                            update_prelaunch_list.append({
+                                "domain": item["domain"],
+                                "title": company_name,
+                                "reason": "本公開済・電話番号未掲載"
+                            })
+                        else:
+                            prelaunch_rows.append([
+                                item["domain"],
+                                f"{item['ip']} ({item['label']})",
+                                today_jst,
+                                company_name,
+                                pref,
+                                ai_res.get("address", ""),
+                                "",
+                                "公開前",
+                                "本公開済・電話番号未掲載",
+                                "",
+                                "",
+                                False,
+                                False
+                            ])
+                    continue
 
                 row_data = [
                     item["domain"],
@@ -1035,13 +1108,15 @@ async def main():
 
                 if item["is_matched_ip"]:
                     new_rows.append(row_data)
+                    if item.get("from_prelaunch"):
+                        remove_prelaunch_list.append(item["domain"])
                 else:
                     unmatched_rows.append(row_data)
 
             if i + GEMINI_BATCH_SIZE < len(valid_sites):
                 await asyncio.sleep(2.0)
 
-        print(f"[{TARGET_OPERATOR}] 判定内訳 -> 通過: {len(new_rows) + len(unmatched_rows)} 件 / AI除外: {drop_stats['ai_false']} 件 / 同業除外: {drop_stats['competitor']} 件")
+        print(f"[{TARGET_OPERATOR}] 判定内訳 -> 即架電通過: {len(new_rows) + len(unmatched_rows)} 件 / 同業・自治体除外: {drop_stats['competitor_or_public']} 件 / AI対象外除外: {drop_stats['ai_false']} 件 / 番号未掲載(公開前退避): {drop_stats['no_phone_hold']} 件")
 
         # AIがエラー（429等）やタイムアウトで全件判定しきれなかった場合は log_updates と remove_pending を空にし、次回確実に再取得・網羅させる
         payload = {
@@ -1050,7 +1125,9 @@ async def main():
             "remove_pending": [] if ai_failed else resolved_pending,
             "rows": new_rows,
             "unmatched_rows": unmatched_rows,
-            "prelaunch_rows": prelaunch_rows
+            "prelaunch_rows": prelaunch_rows,
+            "update_prelaunch": update_prelaunch_list,
+            "remove_prelaunch": remove_prelaunch_list
         }
 
         for attempt in range(8):
@@ -1058,7 +1135,7 @@ async def main():
                 async with session.post(GAS_WEBAPP_URL, json=payload, timeout=35) as post_resp:
                     res_data = await post_resp.json()
                     if res_data.get("status") == "ok":
-                        print(f"[{TARGET_OPERATOR}] GAS送信完了（新着: {res_data.get('added', 0)} 件 / 指定外: {res_data.get('added_unmatched', 0)} 件 / 公開前: {res_data.get('added_prelaunch', 0)} 件 / 進捗保存: {'保留(次回リトライ)' if ai_failed else '更新完了'}）")
+                        print(f"[{TARGET_OPERATOR}] GAS送信完了（新着: {res_data.get('added', 0)} 件 / 指定外: {res_data.get('added_unmatched', 0)} 件 / 公開前追加: {res_data.get('added_prelaunch', 0)} 件 / 公開前昇格削除: {res_data.get('removed_prelaunch', 0)} 件 / 進捗保存: {'保留(次回リトライ)' if ai_failed else '更新完了'}）")
                         break
                     print(f"[{TARGET_OPERATOR}] GASロック待機リトライ ({attempt + 1}/8): {res_data}")
             except Exception as e:
