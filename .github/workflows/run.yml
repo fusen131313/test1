@@ -1,4 +1,4 @@
-name: Auto Fetch New HP Leads (4 Parallel CT Logs)
+name: Auto Fetch New HP Leads (6 Parallel CT Logs)
 
 on:
   workflow_dispatch:
@@ -10,7 +10,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        operator: [google, cloudflare, sectigo, letsencrypt]
+        operator:
+          - google
+          - cloudflare
+          - sectigo
+          - letsencrypt
+          - digicert
+          - other
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,11 +25,12 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: "3.11"
 
       - name: Install dependencies
         run: |
-          pip install aiohttp aiodns beautifulsoup4 cryptography pydantic google-genai
+          python -m pip install --upgrade pip
+          pip install requests beautifulsoup4 cryptography dnspython google-genai
 
       - name: Run crawler for ${{ matrix.operator }}
         env:
