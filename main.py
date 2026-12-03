@@ -40,14 +40,15 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-# 網羅性担保：スキップ（ジャンプ）は一切せず、前回の続きから順番に全件消化する
 MAX_TOTAL_ENTRIES_PER_JOB = 1200000
 MIN_ENTRIES_PER_LOG = 150000
 INITIAL_LOOKBACK_ENTRIES = 250000
 DNS_CONCURRENCY = 200
 MAX_UNMATCHED_HTML_PER_JOB = 450
 GEMINI_BATCH_SIZE = 30
-JOB_SOFT_TIMEOUT_SEC = 720  # 12分安全枠（15分制限の手前で進捗インデックスを確実に保存）
+JOB_SOFT_TIMEOUT_SEC = 720
+MAX_HTML_BYTES = 1500000  # 1.5MB上限（巨大HTML/PDFによるメモリ枯渇・ハング防止）
+MAX_SAN_DOMAINS_PER_CERT = 60  # 大量顧客まとめ発行SAN証明書のノイズ爆発防止
 
 OPERATOR_START_OFFSET = {
     "google": 0,
@@ -56,6 +57,15 @@ OPERATOR_START_OFFSET = {
     "letsencrypt": 18,
     "digicert": 24,
     "other": 30
+}
+
+OPERATOR_BUCKET_INDEX = {
+    "google": 0,
+    "cloudflare": 1,
+    "sectigo": 2,
+    "letsencrypt": 3,
+    "digicert": 4,
+    "other": 5
 }
 
 VALID_JP_PREFECTURES = {
@@ -80,7 +90,11 @@ EXCLUDED_TLDS = {
     "rest", "monster", "xyz", "club"
 }
 
-# 入り口除外：自治体・官公庁・学校・公的ドメイン
+# 指定外調査対象から除外する海外・IT系TLD（制作会社IP完全一致の場合は許可）
+UNMATCHED_EXCLUDED_TLDS = {
+    "io", "ai", "dev", "app", "me", "tv", "cc", "ws", "gg", "sh", "so", "to", "ly", "fm", "am"
+}
+
 EXCLUDED_PUBLIC_DOMAIN_PATTERN = re.compile(
     r"(^|\.)("
     r"lg\.jp|go\.jp|ac\.jp|ed\.jp|metro\.tokyo\.jp|"
@@ -111,7 +125,6 @@ SPAM_RANDOM_DOMAIN_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# ファインズ同業・Webマーケ・制作・開発・広告代理の二重除外パターン
 COMPETITOR_DETAIL_PATTERN = re.compile(
     r"(Web制作|ホームページ制作|HP制作|ウェブサイト制作|Webデザイン|UI/UX|"
     r"動画制作|映像制作|動画マーケティング|YouTube運用|TikTok運用|Instagram運用|LINE公式|"
@@ -123,7 +136,6 @@ COMPETITOR_DETAIL_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# 自治体・官公庁・公的団体・学校の二重除外パターン
 PUBLIC_ORG_PATTERN = re.compile(
     r"(市役所|区役所|町役場|村役場|県庁|都庁|道庁|府庁|自治体|行政機関|独立行政法人|"
     r"商工会|商工会議所|観光協会|振興協会|青年会議所|労働組合|協同組合連合会|"
@@ -137,7 +149,6 @@ PRELAUNCH_TEXT_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# 指定外サイトの事前絞り込み用：日本国内の実在事業・店舗・法人シグナル（API枠の浪費防止）
 JP_BUSINESS_SIGNAL_PATTERN = re.compile(
     r"(株式会社|有限会社|合同会社|合資会社|医療法人|社会福祉法人|一般社団法人|一般財団法人|NPO法人|"
     r"弁護士|税理士|司法書士|行政書士|社会保険労務士|クリニック|医院|歯科|整骨院|接骨院|薬局|サロン|美容室|"
@@ -160,17 +171,30 @@ OVERSEAS_BULK_HOSTING_CIDRS = [
     ipaddress.ip_network("82.165.0.0/16"),
     ipaddress.ip_network("85.214.0.0/15"),
     ipaddress.ip_network("92.204.0.0/15"),
+    ipaddress.ip_network("104.16.0.0/12"),
     ipaddress.ip_network("107.180.0.0/16"),
+    ipaddress.ip_network("134.209.0.0/16"),
+    ipaddress.ip_network("138.68.0.0/16"),
+    ipaddress.ip_network("142.93.0.0/16"),
     ipaddress.ip_network("148.72.0.0/16"),
+    ipaddress.ip_network("157.230.0.0/16"),
+    ipaddress.ip_network("159.65.0.0/16"),
     ipaddress.ip_network("162.241.0.0/16"),
     ipaddress.ip_network("162.255.119.0/24"),
+    ipaddress.ip_network("164.90.0.0/15"),
+    ipaddress.ip_network("165.22.0.0/16"),
+    ipaddress.ip_network("167.71.0.0/16"),
+    ipaddress.ip_network("167.99.0.0/16"),
+    ipaddress.ip_network("172.64.0.0/13"),
     ipaddress.ip_network("173.201.0.0/16"),
+    ipaddress.ip_network("178.128.0.0/16"),
     ipaddress.ip_network("184.168.0.0/16"),
     ipaddress.ip_network("185.27.134.0/24"),
     ipaddress.ip_network("185.230.63.0/24"),
     ipaddress.ip_network("192.185.0.0/16"),
     ipaddress.ip_network("198.54.112.0/20"),
     ipaddress.ip_network("198.71.128.0/17"),
+    ipaddress.ip_network("206.189.0.0/16"),
     ipaddress.ip_network("208.91.196.0/22"),
     ipaddress.ip_network("208.109.0.0/16"),
     ipaddress.ip_network("216.239.32.0/21"),
@@ -200,6 +224,15 @@ FALLBACK_LOGS = {
 HIGH_PRIORITY_LINK = re.compile(r"(company|about|overview|profile|law|tokushoho|contact|inquiry|corporate|gaiyou|kaisya|会社概要|企業情報|法人概要|特定商取引|お問い合わせ)", re.IGNORECASE)
 MID_PRIORITY_LINK = re.compile(r"(shop|store|salon|clinic|access|office|history|service|店舗|医院|サロン|アクセス|事務所|沿革|事業内容)", re.IGNORECASE)
 JP_PHONE_REGEX = re.compile(r"(?:0\d{1,4}[\-\s]?\d{1,4}[\-\s]?\d{3,4}|0120[\-\s]?\d{3}[\-\s]?\d{3}|0800[\-\s]?\d{3}[\-\s]?\d{4})")
+FAX_CONTEXT_REGEX = re.compile(r"(?:fax|ファックス|ファクス|ｆａｘ)\s*[:：]?\s*$", re.IGNORECASE)
+
+def clean_cell_text(val, max_len: int = 200) -> str:
+    if val is None:
+        return ""
+    s = re.sub(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]", " ", str(val)).strip()
+    if len(s) > max_len:
+        s = s[:max_len]
+    return s
 
 def is_overseas_bulk_hosting(ip_str: str) -> bool:
     try:
@@ -238,13 +271,19 @@ def resolve_available_gemini_models() -> list[str]:
     return ordered if ordered else ["gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-flash-latest"]
 
 def normalize_domain(domain: str) -> str:
+    if not domain or not isinstance(domain, str):
+        return ""
     d = domain.strip().lower()
     d = re.sub(r"^https?://", "", d).split("/")[0].split(":")[0]
     d = re.sub(r"^(\*\.)+", "", d)
     d = re.sub(r"^www\.", "", d)
+    if not re.match(r"^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?)+$", d):
+        return ""
     return d
 
 def is_valid_business_domain(domain: str) -> bool:
+    if not domain or len(domain) > 253:
+        return False
     if EXCLUDED_PUBLIC_DOMAIN_PATTERN.search(domain):
         return False
     if EXCLUDED_PLATFORM_PATTERN.search(domain):
@@ -286,6 +325,26 @@ def normalize_jp_phone(phone_str: str) -> str:
     norm = re.sub(r"[‐‑‒–—―ー−]", "-", norm)
     norm = re.sub(r"\s+", "-", norm)
     return norm if is_valid_jp_phone(norm) else ""
+
+def select_best_jp_phone(candidates: list[str] | set[str]) -> str:
+    valid = []
+    for c in candidates:
+        n = normalize_jp_phone(c)
+        if n and n not in valid:
+            valid.append(n)
+    if not valid:
+        return ""
+
+    def score(num: str) -> int:
+        digits = re.sub(r"[^0-9]", "", num)
+        if digits.startswith(("0120", "0800")):
+            return 0
+        if digits.startswith(("090", "080", "070", "050")):
+            return 2
+        return 1  # 市外局番の固定代表番号を最優先
+
+    valid.sort(key=lambda x: (score(x), x))
+    return valid[0]
 
 def classify_operator_bucket(op_name: str) -> str:
     lower = op_name.lower()
@@ -352,7 +411,10 @@ def parse_domains_from_ct_entry(entry: dict, cutoff_dt: datetime.datetime) -> li
         domains = set()
         try:
             ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-            for name in ext.value.get_values_for_type(x509.DNSName):
+            dns_names = ext.value.get_values_for_type(x509.DNSName)
+            if len(dns_names) > MAX_SAN_DOMAINS_PER_CERT:
+                return []
+            for name in dns_names:
                 domains.add(name)
         except x509.ExtensionNotFound:
             for attr in cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME):
@@ -369,9 +431,22 @@ def parse_domains_from_ct_entry(entry: dict, cutoff_dt: datetime.datetime) -> li
         return []
 
 async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, base_url: str, last_idx: int | None, budget: int, cert_cutoff_dt: datetime.datetime, existing_domains: set[str], job_start_ts: float) -> tuple[int, set[str]]:
-    async with session.get(f"{base_url}get-sth", timeout=10) as sth_resp:
-        sth = await sth_resp.json()
-        tree_size = sth["tree_size"]
+    sth = None
+    for attempt in range(3):
+        try:
+            async with session.get(f"{base_url}get-sth", timeout=10) as sth_resp:
+                if sth_resp.status == 200:
+                    sth = await sth_resp.json()
+                    if isinstance(sth, dict) and "tree_size" in sth:
+                        break
+        except Exception:
+            pass
+        await asyncio.sleep(1.5 * (attempt + 1))
+
+    if not sth or "tree_size" not in sth:
+        raise RuntimeError(f"get-sth failed for {log_key}")
+
+    tree_size = int(sth["tree_size"])
 
     if last_idx is None:
         current_idx = max(0, tree_size - INITIAL_LOOKBACK_ENTRIES)
@@ -499,26 +574,43 @@ def decode_html_bytes(raw_bytes: bytes, content_type: str = "") -> str:
             continue
     return raw_bytes.decode("utf-8", errors="replace")
 
-def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> set[str]:
-    tels = set()
+def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> list[str]:
+    ordered_tels = []
+    seen = set()
+
+    def add_tel(raw: str):
+        norm = normalize_jp_phone(raw)
+        if norm and norm not in seen:
+            seen.add(norm)
+            ordered_tels.append(norm)
+
+    # 1. 最優先：明示的な tel: リンク（FAXリンクは除外）
     for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
+        href = str(a.get("href") or "").strip()
         if href.lower().startswith("tel:"):
-            norm = normalize_jp_phone(href[4:].strip())
-            if norm:
-                tels.add(norm)
+            link_txt = a.get_text(" ", strip=True)
+            if "fax" in link_txt.lower() or "ファックス" in link_txt:
+                continue
+            add_tel(href[4:].strip())
+
+    # 2. 画像alt属性（FAX画像除外）
     for img in soup.find_all("img", alt=True):
-        alt_txt = unicodedata.normalize("NFKC", img["alt"].strip())
+        alt_txt = unicodedata.normalize("NFKC", str(img.get("alt") or "").strip())
+        if "fax" in alt_txt.lower() or "ファックス" in alt_txt:
+            continue
         for m in JP_PHONE_REGEX.findall(alt_txt):
-            norm = normalize_jp_phone(m)
-            if norm:
-                tels.add(norm)
+            add_tel(m)
+
+    # 3. 本文テキスト（直前25文字以内に FAX 表記がある番号を除外）
     nfkc_text = unicodedata.normalize("NFKC", plain_text)
-    for m in JP_PHONE_REGEX.findall(nfkc_text):
-        norm = normalize_jp_phone(m)
-        if norm:
-            tels.add(norm)
-    return tels
+    for match in JP_PHONE_REGEX.finditer(nfkc_text):
+        start_pos = match.start()
+        prefix_ctx = nfkc_text[max(0, start_pos - 25):start_pos]
+        if FAX_CONTEXT_REGEX.search(prefix_ctx):
+            continue
+        add_tel(match.group(0))
+
+    return ordered_tels
 
 def extract_meta_info(soup: BeautifulSoup) -> str:
     meta_parts = []
@@ -560,27 +652,62 @@ def extract_meta_info(soup: BeautifulSoup) -> str:
 
     return " / ".join(meta_parts)
 
+def safe_join_and_filter_url(base_url: str, href: str, root_netloc: str) -> str:
+    try:
+        if not href or len(href) > 512:
+            return ""
+        clean_href = href.strip()
+        if not clean_href or clean_href.startswith(("#", "javascript:", "mailto:", "tel:", "data:", "blob:")):
+            return ""
+        if any(ord(ch) < 32 for ch in clean_href):
+            return ""
+        # 相対パスに全角文字や不正URL文字が混在して偽装されるケースを除外
+        if "://" not in clean_href and not clean_href.startswith("/"):
+            if re.search(r'[\s<>"\'｜|◆★●■▲▼]', clean_href):
+                return ""
+        joined = urljoin(base_url, clean_href).split("#")[0]
+        parsed = urlparse(joined)
+        if parsed.scheme not in ("http", "https"):
+            return ""
+        if not parsed.netloc or parsed.netloc != root_netloc:
+            return ""
+        if any(ord(ch) > 127 or ord(ch) <= 32 for ch in parsed.netloc):
+            return ""
+        return joined
+    except Exception:
+        return ""
+
 def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: str, seen_urls: set[str]) -> list[str]:
     high_links = []
     mid_links = []
     for a in soup.find_all("a", href=True):
-        href = a["href"].strip()
-        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+        href = str(a.get("href") or "").strip()
+        full_sub = safe_join_and_filter_url(current_url, href, root_netloc)
+        if not full_sub:
             continue
-        text = a.get_text(strip=True)
-        full_sub = urljoin(current_url, href).split("#")[0]
-        if full_sub in seen_urls or full_sub.rstrip("/") in seen_urls:
-            continue
-        if urlparse(full_sub).netloc != root_netloc:
+        norm_sub = full_sub.rstrip("/")
+        if full_sub in seen_urls or norm_sub in seen_urls:
             continue
 
+        text = a.get_text(strip=True)
         if HIGH_PRIORITY_LINK.search(href) or HIGH_PRIORITY_LINK.search(text):
             seen_urls.add(full_sub)
+            seen_urls.add(norm_sub)
             high_links.append(full_sub)
         elif MID_PRIORITY_LINK.search(href) or MID_PRIORITY_LINK.search(text):
             seen_urls.add(full_sub)
+            seen_urls.add(norm_sub)
             mid_links.append(full_sub)
     return high_links + mid_links
+
+async def read_html_limited(resp: aiohttp.ClientResponse) -> str:
+    ctype = (resp.headers.get("Content-Type") or "").lower()
+    if ctype and ("text/html" not in ctype and "application/xhtml" not in ctype and "text/plain" not in ctype):
+        return ""
+    raw_bytes = await resp.content.read(MAX_HTML_BYTES)
+    if not raw_bytes:
+        return ""
+    return decode_html_bytes(raw_bytes, ctype)
 
 async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, headers: dict, timeout_sec: float) -> tuple[int, str, str, str]:
     candidates = [
@@ -593,17 +720,15 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
     last_err = "接続待機/タイムアウト"
     for url in candidates:
         try:
-            async with session.get(url, headers=headers, timeout=timeout_sec, allow_redirects=True, ssl=False) as resp:
+            async with session.get(url, headers=headers, timeout=timeout_sec, allow_redirects=True, max_redirects=5, ssl=False) as resp:
                 status = resp.status
                 last_status = status
                 if status in (401, 403, 406, 429, 503):
                     last_err = f"認証/WAF制限 (HTTP {status})"
                     continue
                 if 200 <= status < 300:
-                    raw_bytes = await resp.read()
-                    if raw_bytes:
-                        ctype = resp.headers.get("Content-Type", "")
-                        html_str = decode_html_bytes(raw_bytes, ctype)
+                    html_str = await read_html_limited(resp)
+                    if html_str:
                         return status, str(resp.url), html_str, ""
                 else:
                     last_err = f"HTTPエラー ({status})"
@@ -615,7 +740,7 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
             last_err = f"接続待機 ({type(e).__name__})"
     return last_status, "", "", last_err
 
-async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str, set[str]]:
+async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str, list[str]]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
@@ -626,8 +751,8 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     if not html_str:
         if is_matched_ip:
             reason = err_reason if err_reason else (f"HTTP {status}" if status else "接続待機中")
-            return "prelaunch", reason, "", set()
-        return "skip", "", "", set()
+            return "prelaunch", reason, "", []
+        return "skip", "", "", []
 
     soup = BeautifulSoup(html_str, "html.parser")
     title_tag = soup.find("title")
@@ -635,27 +760,30 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 
     meta_refresh = soup.find("meta", attrs={"http-equiv": re.compile(r"^refresh$", re.I)})
     if meta_refresh and meta_refresh.get("content"):
-        m = re.search(r"url\s*=\s*['\"]?([^'\">\s]+)", meta_refresh["content"], re.I)
+        m = re.search(r"url\s*=\s*['\"]?([^'\">\s]+)", str(meta_refresh["content"]), re.I)
         if m:
-            redirect_target = urljoin(final_url, m.group(1).strip())
             try:
-                async with session.get(redirect_target, headers=headers, timeout=req_timeout, allow_redirects=True, ssl=False) as r_resp:
-                    if 200 <= r_resp.status < 300:
-                        final_url = str(r_resp.url)
-                        r_bytes = await r_resp.read()
-                        html_str = decode_html_bytes(r_bytes, r_resp.headers.get("Content-Type", ""))
-                        soup = BeautifulSoup(html_str, "html.parser")
-                        t2 = soup.find("title")
-                        if t2:
-                            page_title = t2.get_text(" ", strip=True)[:80]
+                redirect_target = urljoin(final_url, m.group(1).strip())
+                r_parsed = urlparse(redirect_target)
+                if r_parsed.scheme in ("http", "https") and r_parsed.netloc:
+                    async with session.get(redirect_target, headers=headers, timeout=req_timeout, allow_redirects=True, max_redirects=5, ssl=False) as r_resp:
+                        if 200 <= r_resp.status < 300:
+                            r_html = await read_html_limited(r_resp)
+                            if r_html:
+                                final_url = str(r_resp.url)
+                                html_str = r_html
+                                soup = BeautifulSoup(html_str, "html.parser")
+                                t2 = soup.find("title")
+                                if t2:
+                                    page_title = t2.get_text(" ", strip=True)[:80]
             except Exception:
                 pass
 
     html_tag = soup.find("html")
     if html_tag and html_tag.get("lang"):
-        lang_val = html_tag["lang"].strip().lower()
+        lang_val = str(html_tag["lang"]).strip().lower()
         if lang_val and not lang_val.startswith("ja") and not is_matched_ip:
-            return "skip", "", "", set()
+            return "skip", "", "", []
 
     meta_summary = extract_meta_info(soup)
 
@@ -683,21 +811,23 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
             return "prelaunch", "作成途中/文字少ページ", page_title, tel_numbers
 
     if kana_count < 25:
-        return "skip", "", "", set()
+        return "skip", "", "", []
 
     combined_text = f"【メタ情報・OGP】\n{meta_summary}\n【トップページ】\n{top_text}" if meta_summary else f"【トップページ】\n{top_text}"
     level3_candidates = []
 
     for sub_url in level2_urls:
         try:
-            async with session.get(sub_url, headers=headers, timeout=4.5, ssl=False) as sub_resp:
+            async with session.get(sub_url, headers=headers, timeout=4.5, max_redirects=5, ssl=False) as sub_resp:
                 if sub_resp.status == 200:
-                    sub_bytes = await sub_resp.read()
-                    sub_html = decode_html_bytes(sub_bytes, sub_resp.headers.get("Content-Type", ""))
-                    sub_soup = BeautifulSoup(sub_html, "html.parser")
-                    tel_numbers.update(extract_tel_candidates(sub_soup, sub_soup.get_text(" ", strip=True)))
-                    level3_candidates.extend(collect_priority_links(sub_soup, sub_url, final_netloc, seen_urls))
-                    combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1100]}"
+                    sub_html = await read_html_limited(sub_resp)
+                    if sub_html:
+                        sub_soup = BeautifulSoup(sub_html, "html.parser")
+                        for t in extract_tel_candidates(sub_soup, sub_soup.get_text(" ", strip=True)):
+                            if t not in tel_numbers:
+                                tel_numbers.append(t)
+                        level3_candidates.extend(collect_priority_links(sub_soup, sub_url, final_netloc, seen_urls))
+                        combined_text += f"\n【2階層目】\n{extract_head_and_footer(sub_soup)[:1100]}"
         except Exception:
             pass
 
@@ -705,13 +835,15 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     if level3_candidates and (not tel_numbers or not has_cap_or_emp):
         for l3_url in level3_candidates[:2]:
             try:
-                async with session.get(l3_url, headers=headers, timeout=4.5, ssl=False) as l3_resp:
+                async with session.get(l3_url, headers=headers, timeout=4.5, max_redirects=5, ssl=False) as l3_resp:
                     if l3_resp.status == 200:
-                        l3_bytes = await l3_resp.read()
-                        l3_html = decode_html_bytes(l3_bytes, l3_resp.headers.get("Content-Type", ""))
-                        l3_soup = BeautifulSoup(l3_html, "html.parser")
-                        tel_numbers.update(extract_tel_candidates(l3_soup, l3_soup.get_text(" ", strip=True)))
-                        combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:900]}"
+                        l3_html = await read_html_limited(l3_resp)
+                        if l3_html:
+                            l3_soup = BeautifulSoup(l3_html, "html.parser")
+                            for t in extract_tel_candidates(l3_soup, l3_soup.get_text(" ", strip=True)):
+                                if t not in tel_numbers:
+                                    tel_numbers.append(t)
+                            combined_text += f"\n【3階層目】\n{extract_head_and_footer(l3_soup)[:900]}"
             except Exception:
                 pass
 
@@ -723,26 +855,27 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                 continue
             seen_urls.add(cand_url)
             try:
-                async with session.get(cand_url, headers=headers, timeout=4, ssl=False) as fb_resp:
+                async with session.get(cand_url, headers=headers, timeout=4, max_redirects=5, ssl=False) as fb_resp:
                     if fb_resp.status == 200:
-                        fb_bytes = await fb_resp.read()
-                        fb_html = decode_html_bytes(fb_bytes, fb_resp.headers.get("Content-Type", ""))
-                        fb_soup = BeautifulSoup(fb_html, "html.parser")
-                        found = extract_tel_candidates(fb_soup, fb_soup.get_text(" ", strip=True))
-                        if found:
-                            tel_numbers.update(found)
-                            combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:800]}"
-                            break
+                        fb_html = await read_html_limited(fb_resp)
+                        if fb_html:
+                            fb_soup = BeautifulSoup(fb_html, "html.parser")
+                            found = extract_tel_candidates(fb_soup, fb_soup.get_text(" ", strip=True))
+                            if found:
+                                for t in found:
+                                    if t not in tel_numbers:
+                                        tel_numbers.append(t)
+                                combined_text += f"\n【追加探索】\n{extract_head_and_footer(fb_soup)[:800]}"
+                                break
             except Exception:
                 pass
 
-    # 指定外ドメインはAPI枠節約のため、電話番号＋実在事業シグナルの両方（または明確な事業シグナル）がない趣味・個人サイトを除外
     if not is_matched_ip:
         if not tel_numbers or not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
-            return "skip", "", "", set()
+            return "skip", "", "", []
 
     if tel_numbers:
-        combined_text += f"\n【検出電話番号候補】: {', '.join(sorted(tel_numbers))}"
+        combined_text += f"\n【検出電話番号候補】: {', '.join(tel_numbers[:6])}"
     return "ok", combined_text[:4500], page_title, tel_numbers
 
 async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> tuple[bool, list[dict]]:
@@ -791,7 +924,10 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
                     response_schema=list[SiteAnalysisResult]
                 )
             )
-            res_json = json.loads(response.text)
+            raw_text = getattr(response, "text", None)
+            if not raw_text:
+                raise ValueError("Empty Gemini response text")
+            res_json = json.loads(raw_text)
             return True, (res_json if isinstance(res_json, list) else [])
         except Exception as e:
             err_str = str(e)
@@ -820,7 +956,8 @@ async def main():
     cert_cutoff_dt = now_utc - datetime.timedelta(days=90)
     today_jst = (now_utc + datetime.timedelta(hours=9)).strftime("%Y-%m-%d")
 
-    async with aiohttp.ClientSession() as session:
+    connector = aiohttp.TCPConnector(limit=150, ttl_dns_cache=300)
+    async with aiohttp.ClientSession(connector=connector) as session:
         config = None
         for attempt in range(3):
             try:
@@ -838,7 +975,7 @@ async def main():
         ip_list = config.get("ips", [])
         existing_domains = set(config.get("existing_domains", []))
         ct_state = config.get("ct_state", {})
-        pending_domains = set(config.get("pending_domains", []))
+        all_pending_domains = set(config.get("pending_domains", []))
         prelaunch_candidates = config.get("prelaunch_candidates", [])
 
         target_exact_ip_map = {}
@@ -859,11 +996,17 @@ async def main():
         active_logs = await resolve_all_active_ct_logs(session, TARGET_OPERATOR)
         per_log_budget = max(MIN_ENTRIES_PER_LOG, MAX_TOTAL_ENTRIES_PER_JOB // max(1, len(active_logs)))
 
-        candidate_domains = set()
-        if TARGET_OPERATOR == "google":
-            for pd in pending_domains:
-                if pd not in existing_domains:
-                    candidate_domains.add(pd)
+        # 保留キューを6並列ジョブへハッシュ分割して均等分散（1ジョブ集中によるタイムアウト防止）
+        my_bucket = OPERATOR_BUCKET_INDEX.get(TARGET_OPERATOR, 0)
+        my_pending_shard = set()
+        for pd in all_pending_domains:
+            if pd in existing_domains:
+                continue
+            h_val = int(hashlib.md5(pd.encode("utf-8")).hexdigest()[:8], 16)
+            if h_val % 6 == my_bucket:
+                my_pending_shard.add(pd)
+
+        candidate_domains = set(my_pending_shard)
 
         log_updates = {}
         for log_key, base_url in active_logs:
@@ -876,7 +1019,7 @@ async def main():
             except Exception as e:
                 print(f"[{log_key}] ログ取得スキップ: {e}")
 
-        print(f"[{TARGET_OPERATOR}] フィルタ通過・DNS照会対象ドメイン数: {len(candidate_domains)}")
+        print(f"[{TARGET_OPERATOR}] フィルタ通過・DNS照会対象ドメイン数: {len(candidate_domains)} (うち保留分担: {len(my_pending_shard)} 件)")
 
         matched_targets = []
         unmatched_jp_pool = []
@@ -887,8 +1030,8 @@ async def main():
 
         if candidate_domains:
             ip_map, unresolved_all = await resolve_domains_with_retry_queue(list(candidate_domains))
-            new_pending = [d for d in unresolved_all if d not in pending_domains]
-            resolved_pending = [d for d in ip_map.keys() if d in pending_domains]
+            new_pending = [d for d in unresolved_all if d not in all_pending_domains]
+            resolved_pending = [d for d in ip_map.keys() if d in my_pending_shard]
 
             for domain, resolved_ip in ip_map.items():
                 prefix = get_ip_prefix(resolved_ip)
@@ -907,6 +1050,9 @@ async def main():
                         "from_prelaunch": False
                     })
                 else:
+                    tld = domain.split(".")[-1]
+                    if tld in UNMATCHED_EXCLUDED_TLDS:
+                        continue
                     entry_obj = {
                         "domain": domain,
                         "ip": resolved_ip,
@@ -921,7 +1067,6 @@ async def main():
                     else:
                         unmatched_other_pool.append(entry_obj)
 
-        # 「公開前」シートの再巡回ターゲットを google ジョブで合流（最大150件）
         recheck_count = 0
         if TARGET_OPERATOR == "google" and prelaunch_candidates:
             seen_matched = {t["domain"] for t in matched_targets}
@@ -949,44 +1094,48 @@ async def main():
         update_prelaunch_list = []
         remove_prelaunch_list = []
         html_timed_out = False
+        site_error_count = 0
 
         async def gather_site(target: dict):
-            nonlocal html_timed_out
+            nonlocal html_timed_out, site_error_count
             if time.monotonic() - job_start_ts > JOB_SOFT_TIMEOUT_SEC - 140:
                 html_timed_out = True
                 return
             async with html_sem:
-                state, info_or_text, page_title, tel_set = await fetch_site_status_and_text(
-                    session, target["domain"], target["is_matched_ip"]
-                )
-                if state == "ok":
-                    valid_sites.append({**target, "text": info_or_text, "tel_set": tel_set})
-                elif state == "prelaunch":
-                    if target.get("from_prelaunch"):
-                        update_prelaunch_list.append({
-                            "domain": target["domain"],
-                            "title": page_title,
-                            "reason": info_or_text
-                        })
-                    else:
-                        prelaunch_rows.append([
-                            target["domain"],
-                            f"{target['ip']} ({target['label']})",
-                            today_jst,
-                            page_title,
-                            "",
-                            "",
-                            "",
-                            "公開前",
-                            info_or_text,
-                            "",
-                            "",
-                            False,
-                            False
-                        ])
+                try:
+                    state, info_or_text, page_title, tel_list = await fetch_site_status_and_text(
+                        session, target["domain"], target["is_matched_ip"]
+                    )
+                    if state == "ok":
+                        valid_sites.append({**target, "text": info_or_text, "tel_list": tel_list})
+                    elif state == "prelaunch":
+                        if target.get("from_prelaunch"):
+                            update_prelaunch_list.append({
+                                "domain": target["domain"],
+                                "title": clean_cell_text(page_title, 80),
+                                "reason": clean_cell_text(info_or_text, 100)
+                            })
+                        else:
+                            prelaunch_rows.append([
+                                target["domain"],
+                                f"{target['ip']} ({target['label']})",
+                                today_jst,
+                                clean_cell_text(page_title, 80),
+                                "",
+                                "",
+                                "",
+                                "公開前",
+                                clean_cell_text(info_or_text, 100),
+                                "",
+                                "",
+                                False,
+                                False
+                            ])
+                except Exception:
+                    site_error_count += 1
 
         await asyncio.gather(*(gather_site(t) for t in all_targets))
-        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 / 公開前検出: {len(prelaunch_rows)} 件")
+        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 / 公開前検出: {len(prelaunch_rows)} 件 / 単体サイト例外隔離: {site_error_count} 件")
 
         new_rows = []
         unmatched_rows = []
@@ -1029,15 +1178,18 @@ async def main():
                         ])
                     continue
 
-                company_name = str(ai_res.get("company_name", "")).strip()
-                pref = str(ai_res.get("prefecture", "")).strip()
-                major_ind = str(ai_res.get("major_industry", "")).strip()
-                detail_ind = str(ai_res.get("industry_detail", "")).strip()
-                phone = normalize_jp_phone(str(ai_res.get("phone", "")).strip())
-                if not phone and item.get("tel_set"):
-                    phone = sorted(item["tel_set"])[0]
+                company_name = clean_cell_text(ai_res.get("company_name"), 100)
+                pref = clean_cell_text(ai_res.get("prefecture"), 20)
+                address = clean_cell_text(ai_res.get("address"), 200)
+                major_ind = clean_cell_text(ai_res.get("major_industry"), 40)
+                detail_ind = clean_cell_text(ai_res.get("industry_detail"), 100)
+                capital = clean_cell_text(ai_res.get("capital"), 40)
+                employees = clean_cell_text(ai_res.get("employees"), 40)
 
-                # 同業他社・自治体・公的機関・学校は公開前シートにも残さず完全除外
+                ai_phone = normalize_jp_phone(clean_cell_text(ai_res.get("phone"), 30))
+                html_best_phone = select_best_jp_phone(item.get("tel_list", []))
+                phone = ai_phone if ai_phone else html_best_phone
+
                 is_competitor = (
                     major_ind == "IT・Web・通信"
                     or bool(COMPETITOR_DETAIL_PATTERN.search(detail_ind))
@@ -1062,7 +1214,6 @@ async def main():
                 if pref and pref not in VALID_JP_PREFECTURES:
                     pref = ""
 
-                # 電話番号がどうしても取れなかった制作会社一致案件は「公開前（番号未掲載・要確認）」へ振り分け（即架電リストの純度維持）
                 if not phone:
                     drop_stats["no_phone_hold"] += 1
                     if item["is_matched_ip"]:
@@ -1079,7 +1230,7 @@ async def main():
                                 today_jst,
                                 company_name,
                                 pref,
-                                ai_res.get("address", ""),
+                                address,
                                 "",
                                 "公開前",
                                 "本公開済・電話番号未掲載",
@@ -1096,12 +1247,12 @@ async def main():
                     today_jst,
                     company_name,
                     pref,
-                    ai_res.get("address", ""),
+                    address,
                     phone,
                     major_ind,
                     detail_ind,
-                    ai_res.get("capital", ""),
-                    ai_res.get("employees", ""),
+                    capital,
+                    employees,
                     False,
                     False
                 ]
@@ -1118,7 +1269,6 @@ async def main():
 
         print(f"[{TARGET_OPERATOR}] 判定内訳 -> 即架電通過: {len(new_rows) + len(unmatched_rows)} 件 / 同業・自治体除外: {drop_stats['competitor_or_public']} 件 / AI対象外除外: {drop_stats['ai_false']} 件 / 番号未掲載(公開前退避): {drop_stats['no_phone_hold']} 件")
 
-        # AIがエラー（429等）やタイムアウトで全件判定しきれなかった場合は log_updates と remove_pending を空にし、次回確実に再取得・網羅させる
         payload = {
             "log_updates": {} if ai_failed else log_updates,
             "add_pending": new_pending[:1500],
@@ -1126,7 +1276,7 @@ async def main():
             "rows": new_rows,
             "unmatched_rows": unmatched_rows,
             "prelaunch_rows": prelaunch_rows,
-            "update_prelaunch": update_prelaunch_list,
+            "update_prelaunch": [] if html_timed_out else update_prelaunch_list,
             "remove_prelaunch": remove_prelaunch_list
         }
 
