@@ -40,8 +40,8 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-MAX_TOTAL_ENTRIES_PER_JOB = 1200000
-MIN_ENTRIES_PER_LOG = 150000
+MAX_TOTAL_ENTRIES_PER_JOB = 2400000
+MIN_ENTRIES_PER_LOG = 250000
 INITIAL_LOOKBACK_ENTRIES = 250000
 DNS_CONCURRENCY = 200
 MAX_UNMATCHED_HTML_PER_JOB = 450
@@ -315,7 +315,7 @@ def is_valid_jp_phone(phone_str: str) -> bool:
     cleaned = re.sub(r"[^0-9]", "", norm)
     if cleaned.startswith("81") and len(cleaned) >= 11:
         cleaned = "0" + cleaned[2:]
-    return cleaned.startswith("0") and len(cleaned) in (10, 11)
+    return bool(re.match(r"^0[1-9]", cleaned)) and len(cleaned) in (10, 11)
 
 def normalize_jp_phone(phone_str: str) -> str:
     if not phone_str:
@@ -978,16 +978,21 @@ async def main():
         all_pending_domains = set(config.get("pending_domains", []))
         prelaunch_candidates = config.get("prelaunch_candidates", [])
 
+        def is_named_agency_label(label: str) -> bool:
+            return not bool(re.match(r"^(HP\d+|IPアドレス\d+|指定サーバー)$", label.strip()))
+
         target_exact_ip_map = {}
         target_prefix_map = {}
         for item in ip_list:
             raw_ip = str(item.get("ip", "")).strip()
             srv_name = str(item.get("name", "指定サーバー")).strip()
             if raw_ip:
-                target_exact_ip_map[raw_ip] = srv_name
+                if raw_ip not in target_exact_ip_map or is_named_agency_label(srv_name):
+                    target_exact_ip_map[raw_ip] = srv_name
                 prefix = get_ip_prefix(raw_ip)
-                if prefix and prefix not in target_prefix_map:
-                    target_prefix_map[prefix] = srv_name
+                if prefix:
+                    if prefix not in target_prefix_map or is_named_agency_label(srv_name):
+                        target_prefix_map[prefix] = srv_name
 
         if not target_exact_ip_map:
             print("対象IPリストが空です。")
@@ -1036,10 +1041,13 @@ async def main():
             for domain, resolved_ip in ip_map.items():
                 prefix = get_ip_prefix(resolved_ip)
                 matched_label = None
+                is_global_vercel_ip = resolved_ip in ("216.198.79.1", "216.150.1.1") or prefix in ("216.198.79", "216.150.1")
                 if resolved_ip in target_exact_ip_map:
-                    matched_label = target_exact_ip_map[resolved_ip]
-                elif domain.endswith(".jp") and prefix in target_prefix_map:
-                    matched_label = target_prefix_map[prefix]
+                    if not is_global_vercel_ip or domain.endswith(".jp"):
+                        matched_label = target_exact_ip_map[resolved_ip]
+                elif prefix in target_prefix_map:
+                    if not is_global_vercel_ip or domain.endswith(".jp"):
+                        matched_label = target_prefix_map[prefix]
 
                 if matched_label:
                     matched_targets.append({
@@ -1087,9 +1095,9 @@ async def main():
         unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:max(len(unmatched_jp_pool), MAX_UNMATCHED_HTML_PER_JOB)]
         print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 (うち公開前再巡回: {recheck_count} 件) / 指定外調査対象: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, 非JP: {len(unmatched_other_pool)}, 海外ホスティング除外: {skipped_overseas_bulk}) / 新規保留: {len(new_pending)} 件")
 
-        all_targets = matched_targets + unmatched_targets
         html_sem = asyncio.Semaphore(100)
-        valid_sites = []
+        valid_matched_sites = []
+        valid_unmatched_sites = []
         prelaunch_rows = []
         update_prelaunch_list = []
         remove_prelaunch_list = []
@@ -1107,7 +1115,11 @@ async def main():
                         session, target["domain"], target["is_matched_ip"]
                     )
                     if state == "ok":
-                        valid_sites.append({**target, "text": info_or_text, "tel_list": tel_list})
+                        item_obj = {**target, "text": info_or_text, "tel_list": tel_list}
+                        if target["is_matched_ip"]:
+                            valid_matched_sites.append(item_obj)
+                        else:
+                            valid_unmatched_sites.append(item_obj)
                     elif state == "prelaunch":
                         if target.get("from_prelaunch"):
                             update_prelaunch_list.append({
@@ -1134,8 +1146,14 @@ async def main():
                 except Exception:
                     site_error_count += 1
 
-        await asyncio.gather(*(gather_site(t) for t in all_targets))
-        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 / 公開前検出: {len(prelaunch_rows)} 件 / 単体サイト例外隔離: {site_error_count} 件")
+        # ①制作会社IP一致案件を最優先でHTML取得し、続けて②指定外を取得
+        if matched_targets:
+            await asyncio.gather(*(gather_site(t) for t in matched_targets))
+        if unmatched_targets and not html_timed_out:
+            await asyncio.gather(*(gather_site(t) for t in unmatched_targets))
+
+        valid_sites = valid_matched_sites + valid_unmatched_sites
+        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 (IP一致優先: {len(valid_matched_sites)} 件 / 指定外: {len(valid_unmatched_sites)} 件) / 公開前検出: {len(prelaunch_rows)} 件 / 単体サイト例外隔離: {site_error_count} 件")
 
         new_rows = []
         unmatched_rows = []
