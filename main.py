@@ -40,15 +40,17 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-MAX_TOTAL_ENTRIES_PER_JOB = 2400000
-MIN_ENTRIES_PER_LOG = 250000
-INITIAL_LOOKBACK_ENTRIES = 250000
-DNS_CONCURRENCY = 200
-MAX_UNMATCHED_HTML_PER_JOB = 450
+# 現実的なスループット最適化定数
+MAX_TOTAL_ENTRIES_PER_JOB = 4800000
+MIN_ENTRIES_PER_LOG = 400000
+INITIAL_LOOKBACK_ENTRIES = 300000
+DNS_CONCURRENCY = 250
+MAX_TIER2_JP_HTML_PER_JOB = 300
+MAX_TIER3_OTHER_HTML_PER_JOB = 150
 GEMINI_BATCH_SIZE = 30
-JOB_SOFT_TIMEOUT_SEC = 720
-MAX_HTML_BYTES = 1500000  # 1.5MB上限（巨大HTML/PDFによるメモリ枯渇・ハング防止）
-MAX_SAN_DOMAINS_PER_CERT = 60  # 大量顧客まとめ発行SAN証明書のノイズ爆発防止
+JOB_SOFT_TIMEOUT_SEC = 700
+MAX_HTML_BYTES = 1500000
+MAX_SAN_DOMAINS_PER_CERT = 60
 
 OPERATOR_START_OFFSET = {
     "google": 0,
@@ -90,7 +92,6 @@ EXCLUDED_TLDS = {
     "rest", "monster", "xyz", "club"
 }
 
-# 指定外調査対象から除外する海外・IT系TLD（制作会社IP完全一致の場合は許可）
 UNMATCHED_EXCLUDED_TLDS = {
     "io", "ai", "dev", "app", "me", "tv", "cc", "ws", "gg", "sh", "so", "to", "ly", "fm", "am"
 }
@@ -114,9 +115,11 @@ EXCLUDED_PLATFORM_PATTERN = re.compile(
     re.IGNORECASE
 )
 
+# システム系および既存サイトの多言語翻訳用サブドメインを入口で除外
 EXCLUDED_SUBDOMAIN_PREFIX = re.compile(
     r"^(mail|webmail|smtp|pop|pop3|imap|mx|mx1|mx2|ns|ns1|ns2|dns|ftp|sftp|vpn|remote|rdp|"
-    r"autodiscover|cpanel|whm|plesk|webdisk|api|cdn|static|assets|img|images|media|status)\.",
+    r"autodiscover|cpanel|whm|plesk|webdisk|api|cdn|static|assets|img|images|media|status|"
+    r"ja|en|zh|zh-cn|zh-tw|ko|de|fr|es|it|pt|ru|vi|th|id|ms|km|ga|el|nl|pl|tr|ar|hi)\.",
     re.IGNORECASE
 )
 
@@ -155,6 +158,15 @@ JP_BUSINESS_SIGNAL_PATTERN = re.compile(
     r"代表取締役|院長|理事長|所長|〒\s*\d{3}[\-ー]?\d{4}|会社概要|法人概要|特定商取引法|"
     r"東京都|大阪府|神奈川県|愛知県|埼玉県|千葉県|兵庫県|北海道|福岡県|静岡県|茨城県|広島県|京都府|宮城県|新潟県|長野県|岐阜県|群馬県|栃木県|岡山県|福島県|三重県|熊本県|鹿児島県|沖縄県|滋賀県|山口県|愛媛県|長崎県|奈良県|青森県|岩手県|大分県|石川県|山形県|宮崎県|富山県|秋田県|香川県|和歌山県|佐賀県|山梨県|福井県|徳島県|高知県|島根県|鳥取県)"
 )
+
+# 巨大グローバルCDN・海外HPビルダー（.jpドメインのみ許可し、非.jpの大量ノイズを遮断）
+GLOBAL_CDN_BUILDER_PREFIXES = {
+    "162.159.143", "172.66.3", "198.185.159", "103.169.142", "216.198.79",
+    "162.159.128", "216.150.1", "172.67.134", "104.21.78", "104.21.21",
+    "104.21.45", "76.76.21", "104.26.8", "162.159.129", "104.19.169",
+    "75.2.60", "185.199.108", "185.199.109", "104.17.80", "185.60.251",
+    "185.230.63", "198.49.23", "23.236.62", "23.227.38", "192.0.78"
+}
 
 OVERSEAS_BULK_HOSTING_CIDRS = [
     ipaddress.ip_network("23.227.38.0/24"),
@@ -240,6 +252,11 @@ def is_overseas_bulk_hosting(ip_str: str) -> bool:
         return any(ip_obj in net for net in OVERSEAS_BULK_HOSTING_CIDRS)
     except Exception:
         return False
+
+def is_global_cdn_or_builder(ip_str: str, prefix: str) -> bool:
+    if prefix in GLOBAL_CDN_BUILDER_PREFIXES:
+        return True
+    return is_overseas_bulk_hosting(ip_str)
 
 def resolve_available_gemini_models() -> list[str]:
     preferred_order = [
@@ -341,7 +358,7 @@ def select_best_jp_phone(candidates: list[str] | set[str]) -> str:
             return 0
         if digits.startswith(("090", "080", "070", "050")):
             return 2
-        return 1  # 市外局番の固定代表番号を最優先
+        return 1
 
     valid.sort(key=lambda x: (score(x), x))
     return valid[0]
@@ -461,12 +478,12 @@ async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, bas
 
     extracted = set()
     while current_idx <= target_end:
-        if time.monotonic() - job_start_ts > 240:
+        if time.monotonic() - job_start_ts > 260:
             break
 
         batch_ranges = []
         temp_idx = current_idx
-        for _ in range(4):
+        for _ in range(6):
             if temp_idx > target_end:
                 break
             req_end = min(target_end, temp_idx + 1023)
@@ -584,7 +601,6 @@ def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> list[str]:
             seen.add(norm)
             ordered_tels.append(norm)
 
-    # 1. 最優先：明示的な tel: リンク（FAXリンクは除外）
     for a in soup.find_all("a", href=True):
         href = str(a.get("href") or "").strip()
         if href.lower().startswith("tel:"):
@@ -593,7 +609,6 @@ def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> list[str]:
                 continue
             add_tel(href[4:].strip())
 
-    # 2. 画像alt属性（FAX画像除外）
     for img in soup.find_all("img", alt=True):
         alt_txt = unicodedata.normalize("NFKC", str(img.get("alt") or "").strip())
         if "fax" in alt_txt.lower() or "ファックス" in alt_txt:
@@ -601,7 +616,6 @@ def extract_tel_candidates(soup: BeautifulSoup, plain_text: str) -> list[str]:
         for m in JP_PHONE_REGEX.findall(alt_txt):
             add_tel(m)
 
-    # 3. 本文テキスト（直前25文字以内に FAX 表記がある番号を除外）
     nfkc_text = unicodedata.normalize("NFKC", plain_text)
     for match in JP_PHONE_REGEX.finditer(nfkc_text):
         start_pos = match.start()
@@ -661,7 +675,6 @@ def safe_join_and_filter_url(base_url: str, href: str, root_netloc: str) -> str:
             return ""
         if any(ord(ch) < 32 for ch in clean_href):
             return ""
-        # 相対パスに全角文字や不正URL文字が混在して偽装されるケースを除外
         if "://" not in clean_href and not clean_href.startswith("/"):
             if re.search(r'[\s<>"\'｜|◆★●■▲▼]', clean_href):
                 return ""
@@ -717,7 +730,7 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
         f"http://www.{domain}"
     ]
     last_status = 0
-    last_err = "接続待機/タイムアウト"
+    last_err = ""
     for url in candidates:
         try:
             async with session.get(url, headers=headers, timeout=timeout_sec, allow_redirects=True, max_redirects=5, ssl=False) as resp:
@@ -731,13 +744,13 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
                     if html_str:
                         return status, str(resp.url), html_str, ""
                 else:
-                    last_err = f"HTTPエラー ({status})"
+                    last_err = f"HTTP {status}"
         except asyncio.TimeoutError:
             last_err = "接続タイムアウト"
         except aiohttp.ClientSSLError:
             last_err = "SSL反映待ち/SNI不一致"
-        except Exception as e:
-            last_err = f"接続待機 ({type(e).__name__})"
+        except Exception:
+            last_err = ""
     return last_status, "", "", last_err
 
 async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str, list[str]]:
@@ -745,13 +758,14 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
     }
-    req_timeout = 8.0 if is_matched_ip else 4.5
+    req_timeout = 7.5 if is_matched_ip else 4.5
     status, final_url, html_str, err_reason = await try_fetch_url_sequence(session, domain, headers, req_timeout)
 
     if not html_str:
-        if is_matched_ip:
-            reason = err_reason if err_reason else (f"HTTP {status}" if status else "接続待機中")
-            return "prelaunch", reason, "", []
+        # 死んだドメイン(DNS失敗/404等)は公開前シートへ入れずスキップし、公開準備中/WAF/SSL待ちのみ保存
+        if is_matched_ip and (domain.endswith(".jp") or status in (401, 403, 503) or "SSL" in err_reason or "タイムアウト" in err_reason):
+            if status != 404 and err_reason:
+                return "prelaunch", err_reason, "", []
         return "skip", "", "", []
 
     soup = BeautifulSoup(html_str, "html.parser")
@@ -807,7 +821,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     if is_matched_ip:
         if PRELAUNCH_TEXT_PATTERN.search(eval_text):
             return "prelaunch", "公開準備中/初期ページ", page_title, tel_numbers
-        if kana_count < 25:
+        if kana_count < 25 and (domain.endswith(".jp") or kana_count > 0):
             return "prelaunch", "作成途中/文字少ページ", page_title, tel_numbers
 
     if kana_count < 25:
@@ -881,19 +895,19 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
 async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, candidate_models: list[str]) -> tuple[bool, list[dict]]:
     sites_block = ""
     for idx, item in enumerate(site_items):
-        matched_note = "【制作会社サーバー一致】" if item.get("is_matched_ip") else ""
+        matched_note = "【国内制作会社・実績サーバー一致】" if item.get("is_matched_ip") else ""
         sites_block += f"\n--- サイトID: {idx} | ドメイン: {item['domain']} {matched_note} ---\n{item['text']}\n"
 
     prompt = f"""
 あなたは日本のBtoBテレアポ営業リスト作成専門のアナリストです。本日は {today_str} です。
 以下の複数サイト（サイトID: 0〜{len(site_items)-1}）を分析し、指定のJSON配列スキーマで回答してください。
 
-【最重要目的：HP公開・リニューアル直後の中小企業・店舗の営業リスト抽出】
-- 以下の明確な除外対象に該当する場合は、`【制作会社サーバー一致】` であっても**例外なく `is_japan_business: false`** にしてください：
+【最重要目的：国内のWeb制作会社が納品した新規・リニューアル中小企業HPの営業リスト抽出】
+- 以下の明確な除外対象に該当する場合は、`【国内制作会社・実績サーバー一致】` であっても**例外なく `is_japan_business: false`** にしてください：
   1. **同業他社・競合**：Web制作・ホームページ制作・動画制作・映像制作・MEO対策・SEO対策・SNS運用代行・Web広告代理店・デジタルマーケティング・DX支援・システム/アプリ開発会社
   2. **公的機関・団体・教育機関**：自治体（市区町村・都道府県）・官公庁・商工会・商工会議所・観光協会・青年会議所・財団法人・学校法人・大学・小中高・幼稚園
-  3. **テレアポ対象外**：上場大企業・大手フランチャイズチェーン・個人ブログ・ニュースメディア・ポータルサイト・比較ランキングサイト・実店舗のないネット通販専用ECサイト・海外企業サイト
-- 上記1〜3に該当しない**日本国内の一般中小企業・店舗・クリニック・医院・サロン・士業・工務店・不動産・飲食店・個人事業主**については、情報量が少ないLPや開業直後サイトであっても**取りこぼさず `is_japan_business: true`** にしてください。
+  3. **テレアポ対象外**：上場大企業・大手フランチャイズチェーン・個人ブログ・ニュースメディア・ポータルサイト・比較ランキングサイト・実店舗のないネット通販専用ECサイト・海外企業サイト・中身が極端に薄い個人趣味ページ
+- 上記1〜3に該当しない**日本国内の一般中小企業・店舗・クリニック・医院・サロン・士業・工務店・不動産・飲食店**については、開業直後やリニューアル直後のLPであっても**取りこぼさず `is_japan_business: true`** にしてください。
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
@@ -1001,7 +1015,6 @@ async def main():
         active_logs = await resolve_all_active_ct_logs(session, TARGET_OPERATOR)
         per_log_budget = max(MIN_ENTRIES_PER_LOG, MAX_TOTAL_ENTRIES_PER_JOB // max(1, len(active_logs)))
 
-        # 保留キューを6並列ジョブへハッシュ分割して均等分散（1ジョブ集中によるタイムアウト防止）
         my_bucket = OPERATOR_BUCKET_INDEX.get(TARGET_OPERATOR, 0)
         my_pending_shard = set()
         for pd in all_pending_domains:
@@ -1026,12 +1039,12 @@ async def main():
 
         print(f"[{TARGET_OPERATOR}] フィルタ通過・DNS照会対象ドメイン数: {len(candidate_domains)} (うち保留分担: {len(my_pending_shard)} 件)")
 
-        matched_targets = []
-        unmatched_jp_pool = []
-        unmatched_other_pool = []
+        tier1_matched_targets = []
+        tier2_jp_targets = []
+        tier3_other_targets = []
         new_pending = []
         resolved_pending = []
-        skipped_overseas_bulk = 0
+        skipped_noise_cdn = 0
 
         if candidate_domains:
             ip_map, unresolved_all = await resolve_domains_with_retry_queue(list(candidate_domains))
@@ -1040,51 +1053,62 @@ async def main():
 
             for domain, resolved_ip in ip_map.items():
                 prefix = get_ip_prefix(resolved_ip)
+                is_jp = domain.endswith(".jp")
+                is_cdn = is_global_cdn_or_builder(resolved_ip, prefix)
+
                 matched_label = None
-                is_global_vercel_ip = resolved_ip in ("216.198.79.1", "216.150.1.1") or prefix in ("216.198.79", "216.150.1")
                 if resolved_ip in target_exact_ip_map:
-                    if not is_global_vercel_ip or domain.endswith(".jp"):
-                        matched_label = target_exact_ip_map[resolved_ip]
+                    matched_label = target_exact_ip_map[resolved_ip]
                 elif prefix in target_prefix_map:
-                    if not is_global_vercel_ip or domain.endswith(".jp"):
-                        matched_label = target_prefix_map[prefix]
+                    matched_label = target_prefix_map[prefix]
+
+                # 巨大CDN/海外HPビルダーは .jp ドメインのみ許可（非.jp の爆発ノイズを遮断）
+                if is_cdn and not is_jp:
+                    skipped_noise_cdn += 1
+                    continue
 
                 if matched_label:
-                    matched_targets.append({
+                    tier1_matched_targets.append({
                         "domain": domain,
                         "ip": resolved_ip,
                         "label": matched_label,
                         "is_matched_ip": True,
                         "from_prelaunch": False
                     })
-                else:
-                    tld = domain.split(".")[-1]
-                    if tld in UNMATCHED_EXCLUDED_TLDS:
-                        continue
-                    entry_obj = {
+                elif is_jp:
+                    tier2_jp_targets.append({
                         "domain": domain,
                         "ip": resolved_ip,
                         "label": "指定外",
                         "is_matched_ip": False,
                         "from_prelaunch": False
-                    }
-                    if domain.endswith(".jp"):
-                        unmatched_jp_pool.append(entry_obj)
-                    elif is_overseas_bulk_hosting(resolved_ip):
-                        skipped_overseas_bulk += 1
-                    else:
-                        unmatched_other_pool.append(entry_obj)
+                    })
+                else:
+                    tld = domain.split(".")[-1]
+                    if tld in UNMATCHED_EXCLUDED_TLDS:
+                        continue
+                    tier3_other_targets.append({
+                        "domain": domain,
+                        "ip": resolved_ip,
+                        "label": "指定外",
+                        "is_matched_ip": False,
+                        "from_prelaunch": False
+                    })
 
         recheck_count = 0
         if TARGET_OPERATOR == "google" and prelaunch_candidates:
-            seen_matched = {t["domain"] for t in matched_targets}
+            seen_matched = {t["domain"] for t in tier1_matched_targets}
             for pc in prelaunch_candidates:
                 dom = normalize_domain(str(pc.get("domain", "")))
                 if not dom or dom in seen_matched or not is_valid_business_domain(dom):
                     continue
-                matched_targets.append({
+                pc_ip = str(pc.get("ip", "")).strip()
+                pc_pref = get_ip_prefix(pc_ip)
+                if is_global_cdn_or_builder(pc_ip, pc_pref) and not dom.endswith(".jp"):
+                    continue
+                tier1_matched_targets.append({
                     "domain": dom,
-                    "ip": str(pc.get("ip", "")).strip(),
+                    "ip": pc_ip,
                     "label": str(pc.get("label", "指定サーバー")).strip(),
                     "is_matched_ip": True,
                     "from_prelaunch": True
@@ -1092,8 +1116,13 @@ async def main():
                 seen_matched.add(dom)
                 recheck_count += 1
 
-        unmatched_targets = (unmatched_jp_pool + unmatched_other_pool)[:max(len(unmatched_jp_pool), MAX_UNMATCHED_HTML_PER_JOB)]
-        print(f"[{TARGET_OPERATOR}] 実績IP一致: {len(matched_targets)} 件 (うち公開前再巡回: {recheck_count} 件) / 指定外調査対象: {len(unmatched_targets)} 件 (.jp: {len(unmatched_jp_pool)}, 非JP: {len(unmatched_other_pool)}, 海外ホスティング除外: {skipped_overseas_bulk}) / 新規保留: {len(new_pending)} 件")
+        unmatched_targets = tier2_jp_targets[:MAX_TIER2_JP_HTML_PER_JOB] + tier3_other_targets[:MAX_TIER3_OTHER_HTML_PER_JOB]
+        print(
+            f"[{TARGET_OPERATOR}] Tier1(制作会社・実績IP一致): {len(tier1_matched_targets)} 件 (うち公開前再巡回: {recheck_count} 件) / "
+            f"Tier2(.jp指定外): {min(len(tier2_jp_targets), MAX_TIER2_JP_HTML_PER_JOB)}/{len(tier2_jp_targets)} 件 / "
+            f"Tier3(非JP指定外): {min(len(tier3_other_targets), MAX_TIER3_OTHER_HTML_PER_JOB)}/{len(tier3_other_targets)} 件 / "
+            f"海外CDN・ホスティング除外: {skipped_noise_cdn} 件 / 新規保留: {len(new_pending)} 件"
+        )
 
         html_sem = asyncio.Semaphore(100)
         valid_matched_sites = []
@@ -1146,14 +1175,14 @@ async def main():
                 except Exception:
                     site_error_count += 1
 
-        # ①制作会社IP一致案件を最優先でHTML取得し、続けて②指定外を取得
-        if matched_targets:
-            await asyncio.gather(*(gather_site(t) for t in matched_targets))
+        # Tier 1（制作会社・実績IP一致）を最優先でHTML取得し、続けてTier 2/3を取得
+        if tier1_matched_targets:
+            await asyncio.gather(*(gather_site(t) for t in tier1_matched_targets))
         if unmatched_targets and not html_timed_out:
             await asyncio.gather(*(gather_site(t) for t in unmatched_targets))
 
         valid_sites = valid_matched_sites + valid_unmatched_sites
-        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 (IP一致優先: {len(valid_matched_sites)} 件 / 指定外: {len(valid_unmatched_sites)} 件) / 公開前検出: {len(prelaunch_rows)} 件 / 単体サイト例外隔離: {site_error_count} 件")
+        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 (Tier1優先: {len(valid_matched_sites)} 件 / Tier2-3指定外: {len(valid_unmatched_sites)} 件) / 公開前検出: {len(prelaunch_rows)} 件 / 例外隔離: {site_error_count} 件")
 
         new_rows = []
         unmatched_rows = []
