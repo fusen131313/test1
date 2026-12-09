@@ -53,13 +53,14 @@ JOB_SOFT_TIMEOUT_SEC = 690
 MAX_HTML_BYTES = 1500000
 MAX_SAN_DOMAINS_PER_CERT = 60
 
+# GASロック競合を防ぐため各ジョブの開始タイミングを20秒ずつ分散
 OPERATOR_START_OFFSET = {
     "google": 0,
-    "cloudflare": 12,
-    "sectigo": 24,
-    "letsencrypt": 36,
-    "digicert": 48,
-    "other": 60
+    "cloudflare": 20,
+    "sectigo": 40,
+    "letsencrypt": 60,
+    "digicert": 80,
+    "other": 100
 }
 
 OPERATOR_BUCKET_INDEX = {
@@ -95,11 +96,6 @@ EXCLUDED_TLDS = {
 
 UNMATCHED_EXCLUDED_TLDS = {
     "io", "ai", "dev", "app", "me", "tv", "cc", "ws", "gg", "sh", "so", "to", "ly", "fm", "am"
-}
-
-# DNS未解決時に保留キューへ入れるビジネスTLD
-RETRYABLE_BUSINESS_TLDS = {
-    "jp", "com", "net", "co", "org", "biz", "info", "pro", "studio", "site", "shop", "tokyo", "osaka", "nagoya", "fukuoka"
 }
 
 EXCLUDED_PUBLIC_DOMAIN_PATTERN = re.compile(
@@ -565,10 +561,9 @@ async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str
                 except Exception:
                     pass
 
-            if not resolved:
-                tld = domain.split(".")[-1]
-                if tld in RETRYABLE_BUSINESS_TLDS:
-                    unresolved_candidates.append(domain)
+            # GASのロックタイムアウトを防ぐため保留キューは国内.jpのみに絞る
+            if not resolved and domain.endswith(".jp"):
+                unresolved_candidates.append(domain)
 
     await asyncio.gather(*(lookup(d) for d in domains))
     return ip_map, unresolved_candidates
@@ -832,7 +827,6 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         if kana_count < 25 and (domain.endswith(".jp") or kana_count > 0):
             return "prelaunch", "作成途中/文字少ページ", page_title, tel_numbers
 
-    # 軽量モード（CDN上の非.jp救済）は、トップに日本語かな35文字以上＋日本企業シグナルがある場合のみ深掘りへ進む
     if light_mode:
         if kana_count < 35 or not JP_BUSINESS_SIGNAL_PATTERN.search(eval_text):
             return "skip", "", "", []
@@ -897,7 +891,6 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                 pass
 
     if not is_matched_ip:
-        # 設定外でも .jp で日本企業シグナルがあれば番号未掲載でもAI判定へ渡して公開前追跡できるようにする
         if not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
             return "skip", "", "", []
         if not tel_numbers and not domain.endswith(".jp"):
@@ -988,7 +981,7 @@ async def main():
     connector = aiohttp.TCPConnector(limit=180, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         config = None
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 async with session.get(f"{GAS_WEBAPP_URL}?action=get_config", timeout=30) as resp:
                     if resp.status == 200:
@@ -1121,7 +1114,6 @@ async def main():
                         "light_mode": False
                     })
 
-        # 全6ジョブで公開前リストをハッシュ分散して同時再巡回（合計最大900件/回）
         recheck_count = 0
         if prelaunch_candidates:
             seen_matched = {t["domain"] for t in tier1_matched_targets}
@@ -1157,7 +1149,7 @@ async def main():
             f"Tier2(.jp指定外): {min(len(tier2_jp_targets), MAX_TIER2_JP_HTML_PER_JOB)}/{len(tier2_jp_targets)} 件 / "
             f"Tier3(非JP指定外): {min(len(tier3_other_targets), MAX_TIER3_OTHER_HTML_PER_JOB)}/{len(tier3_other_targets)} 件 / "
             f"Tier4(CDN軽量救済): {min(len(tier4_cdn_light_targets), MAX_TIER4_CDN_COM_LIGHT_PER_JOB)}/{len(tier4_cdn_light_targets)} 件 / "
-            f"新規保留: {len(new_pending)} 件"
+            f"新規保留(.jp): {len(new_pending)} 件"
         )
 
         html_sem = asyncio.Semaphore(120)
@@ -1351,9 +1343,10 @@ async def main():
 
         print(f"[{TARGET_OPERATOR}] 判定内訳 -> 即架電通過: {len(new_rows) + len(unmatched_rows)} 件 / 同業・自治体除外: {drop_stats['competitor_or_public']} 件 / AI対象外除外: {drop_stats['ai_false']} 件 / 番号未掲載(公開前退避): {drop_stats['no_phone_hold']} 件")
 
+        # 送信データ量を軽く保ち(add_pending最大300件)、GASロックタイムアウトを確実に回避
         payload = {
             "log_updates": {} if ai_failed else log_updates,
-            "add_pending": new_pending[:2500],
+            "add_pending": new_pending[:300],
             "remove_pending": [] if ai_failed else resolved_pending,
             "rows": new_rows,
             "unmatched_rows": unmatched_rows,
@@ -1362,17 +1355,17 @@ async def main():
             "remove_prelaunch": remove_prelaunch_list
         }
 
-        for attempt in range(8):
+        for attempt in range(15):
             try:
-                async with session.post(GAS_WEBAPP_URL, json=payload, timeout=35) as post_resp:
+                async with session.post(GAS_WEBAPP_URL, json=payload, timeout=45) as post_resp:
                     res_data = await post_resp.json()
                     if res_data.get("status") == "ok":
                         print(f"[{TARGET_OPERATOR}] GAS送信完了（新着: {res_data.get('added', 0)} 件 / 指定外: {res_data.get('added_unmatched', 0)} 件 / 公開前追加: {res_data.get('added_prelaunch', 0)} 件 / 公開前昇格削除: {res_data.get('removed_prelaunch', 0)} 件 / 進捗保存: {'保留(次回リトライ)' if ai_failed else '更新完了'}）")
                         break
-                    print(f"[{TARGET_OPERATOR}] GASロック待機リトライ ({attempt + 1}/8): {res_data}")
+                    print(f"[{TARGET_OPERATOR}] GASロック待機リトライ ({attempt + 1}/15): {res_data}")
             except Exception as e:
-                print(f"[{TARGET_OPERATOR}] GAS送信リトライ ({attempt + 1}/8): {e}")
-            await asyncio.sleep(random.uniform(3.0, 6.0) + attempt * 2)
+                print(f"[{TARGET_OPERATOR}] GAS送信リトライ ({attempt + 1}/15): {e}")
+            await asyncio.sleep(random.uniform(4.0, 8.0) + attempt * 2)
 
 if __name__ == "__main__":
     asyncio.run(main())
