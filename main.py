@@ -40,25 +40,26 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-# 現実的なスループット最適化定数
-MAX_TOTAL_ENTRIES_PER_JOB = 4800000
-MIN_ENTRIES_PER_LOG = 400000
-INITIAL_LOOKBACK_ENTRIES = 300000
-DNS_CONCURRENCY = 250
-MAX_TIER2_JP_HTML_PER_JOB = 300
-MAX_TIER3_OTHER_HTML_PER_JOB = 150
+# 網羅性最大化チューニング定数（12分セーフティタイマーの枠をフル活用）
+MAX_TOTAL_ENTRIES_PER_JOB = 6000000
+MIN_ENTRIES_PER_LOG = 500000
+INITIAL_LOOKBACK_ENTRIES = 350000
+DNS_CONCURRENCY = 300
+MAX_TIER2_JP_HTML_PER_JOB = 800
+MAX_TIER3_OTHER_HTML_PER_JOB = 500
+MAX_TIER4_CDN_COM_LIGHT_PER_JOB = 250
 GEMINI_BATCH_SIZE = 30
-JOB_SOFT_TIMEOUT_SEC = 700
+JOB_SOFT_TIMEOUT_SEC = 690
 MAX_HTML_BYTES = 1500000
 MAX_SAN_DOMAINS_PER_CERT = 60
 
 OPERATOR_START_OFFSET = {
     "google": 0,
-    "cloudflare": 6,
-    "sectigo": 12,
-    "letsencrypt": 18,
-    "digicert": 24,
-    "other": 30
+    "cloudflare": 12,
+    "sectigo": 24,
+    "letsencrypt": 36,
+    "digicert": 48,
+    "other": 60
 }
 
 OPERATOR_BUCKET_INDEX = {
@@ -94,6 +95,11 @@ EXCLUDED_TLDS = {
 
 UNMATCHED_EXCLUDED_TLDS = {
     "io", "ai", "dev", "app", "me", "tv", "cc", "ws", "gg", "sh", "so", "to", "ly", "fm", "am"
+}
+
+# DNS未解決時に保留キューへ入れるビジネスTLD
+RETRYABLE_BUSINESS_TLDS = {
+    "jp", "com", "net", "co", "org", "biz", "info", "pro", "studio", "site", "shop", "tokyo", "osaka", "nagoya", "fukuoka"
 }
 
 EXCLUDED_PUBLIC_DOMAIN_PATTERN = re.compile(
@@ -159,7 +165,7 @@ JP_BUSINESS_SIGNAL_PATTERN = re.compile(
     r"東京都|大阪府|神奈川県|愛知県|埼玉県|千葉県|兵庫県|北海道|福岡県|静岡県|茨城県|広島県|京都府|宮城県|新潟県|長野県|岐阜県|群馬県|栃木県|岡山県|福島県|三重県|熊本県|鹿児島県|沖縄県|滋賀県|山口県|愛媛県|長崎県|奈良県|青森県|岩手県|大分県|石川県|山形県|宮崎県|富山県|秋田県|香川県|和歌山県|佐賀県|山梨県|福井県|徳島県|高知県|島根県|鳥取県)"
 )
 
-# 巨大グローバルCDN・海外HPビルダー（.jpドメインのみ許可し、非.jpの大量ノイズを遮断）
+# 巨大グローバルCDN・海外HPビルダー（.jpは無条件通過、非.jpは軽量日本語判定を通過した案件のみ救済）
 GLOBAL_CDN_BUILDER_PREFIXES = {
     "162.159.143", "172.66.3", "198.185.159", "103.169.142", "216.198.79",
     "162.159.128", "216.150.1", "172.67.134", "104.21.78", "104.21.21",
@@ -559,8 +565,10 @@ async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str
                 except Exception:
                     pass
 
-            if not resolved and domain.endswith(".jp"):
-                unresolved_candidates.append(domain)
+            if not resolved:
+                tld = domain.split(".")[-1]
+                if tld in RETRYABLE_BUSINESS_TLDS:
+                    unresolved_candidates.append(domain)
 
     await asyncio.gather(*(lookup(d) for d in domains))
     return ip_map, unresolved_candidates
@@ -713,16 +721,16 @@ def collect_priority_links(soup: BeautifulSoup, current_url: str, root_netloc: s
             mid_links.append(full_sub)
     return high_links + mid_links
 
-async def read_html_limited(resp: aiohttp.ClientResponse) -> str:
+async def read_html_limited(resp: aiohttp.ClientResponse, max_bytes: int = MAX_HTML_BYTES) -> str:
     ctype = (resp.headers.get("Content-Type") or "").lower()
     if ctype and ("text/html" not in ctype and "application/xhtml" not in ctype and "text/plain" not in ctype):
         return ""
-    raw_bytes = await resp.content.read(MAX_HTML_BYTES)
+    raw_bytes = await resp.content.read(max_bytes)
     if not raw_bytes:
         return ""
     return decode_html_bytes(raw_bytes, ctype)
 
-async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, headers: dict, timeout_sec: float) -> tuple[int, str, str, str]:
+async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, headers: dict, timeout_sec: float, max_bytes: int = MAX_HTML_BYTES) -> tuple[int, str, str, str]:
     candidates = [
         f"https://{domain}",
         f"https://www.{domain}",
@@ -740,7 +748,7 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
                     last_err = f"認証/WAF制限 (HTTP {status})"
                     continue
                 if 200 <= status < 300:
-                    html_str = await read_html_limited(resp)
+                    html_str = await read_html_limited(resp, max_bytes)
                     if html_str:
                         return status, str(resp.url), html_str, ""
                 else:
@@ -753,16 +761,16 @@ async def try_fetch_url_sequence(session: aiohttp.ClientSession, domain: str, he
             last_err = ""
     return last_status, "", "", last_err
 
-async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool) -> tuple[str, str, str, list[str]]:
+async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str, is_matched_ip: bool, light_mode: bool = False) -> tuple[str, str, str, list[str]]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/131.0.0.0 Safari/537.36",
         "Accept-Language": "ja,en-US;q=0.9,en;q=0.8"
     }
-    req_timeout = 7.5 if is_matched_ip else 4.5
-    status, final_url, html_str, err_reason = await try_fetch_url_sequence(session, domain, headers, req_timeout)
+    req_timeout = 7.5 if is_matched_ip else (3.5 if light_mode else 4.5)
+    read_limit = 120000 if light_mode else MAX_HTML_BYTES
+    status, final_url, html_str, err_reason = await try_fetch_url_sequence(session, domain, headers, req_timeout, read_limit)
 
     if not html_str:
-        # 死んだドメイン(DNS失敗/404等)は公開前シートへ入れずスキップし、公開準備中/WAF/SSL待ちのみ保存
         if is_matched_ip and (domain.endswith(".jp") or status in (401, 403, 503) or "SSL" in err_reason or "タイムアウト" in err_reason):
             if status != 404 and err_reason:
                 return "prelaunch", err_reason, "", []
@@ -782,7 +790,7 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                 if r_parsed.scheme in ("http", "https") and r_parsed.netloc:
                     async with session.get(redirect_target, headers=headers, timeout=req_timeout, allow_redirects=True, max_redirects=5, ssl=False) as r_resp:
                         if 200 <= r_resp.status < 300:
-                            r_html = await read_html_limited(r_resp)
+                            r_html = await read_html_limited(r_resp, read_limit)
                             if r_html:
                                 final_url = str(r_resp.url)
                                 html_str = r_html
@@ -824,7 +832,11 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
         if kana_count < 25 and (domain.endswith(".jp") or kana_count > 0):
             return "prelaunch", "作成途中/文字少ページ", page_title, tel_numbers
 
-    if kana_count < 25:
+    # 軽量モード（CDN上の非.jp救済）は、トップに日本語かな35文字以上＋日本企業シグナルがある場合のみ深掘りへ進む
+    if light_mode:
+        if kana_count < 35 or not JP_BUSINESS_SIGNAL_PATTERN.search(eval_text):
+            return "skip", "", "", []
+    elif kana_count < 25:
         return "skip", "", "", []
 
     combined_text = f"【メタ情報・OGP】\n{meta_summary}\n【トップページ】\n{top_text}" if meta_summary else f"【トップページ】\n{top_text}"
@@ -885,7 +897,10 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
                 pass
 
     if not is_matched_ip:
-        if not tel_numbers or not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
+        # 設定外でも .jp で日本企業シグナルがあれば番号未掲載でもAI判定へ渡して公開前追跡できるようにする
+        if not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
+            return "skip", "", "", []
+        if not tel_numbers and not domain.endswith(".jp"):
             return "skip", "", "", []
 
     if tel_numbers:
@@ -970,7 +985,7 @@ async def main():
     cert_cutoff_dt = now_utc - datetime.timedelta(days=90)
     today_jst = (now_utc + datetime.timedelta(hours=9)).strftime("%Y-%m-%d")
 
-    connector = aiohttp.TCPConnector(limit=150, ttl_dns_cache=300)
+    connector = aiohttp.TCPConnector(limit=180, ttl_dns_cache=300)
     async with aiohttp.ClientSession(connector=connector) as session:
         config = None
         for attempt in range(3):
@@ -1042,9 +1057,9 @@ async def main():
         tier1_matched_targets = []
         tier2_jp_targets = []
         tier3_other_targets = []
+        tier4_cdn_light_targets = []
         new_pending = []
         resolved_pending = []
-        skipped_noise_cdn = 0
 
         if candidate_domains:
             ip_map, unresolved_all = await resolve_domains_with_retry_queue(list(candidate_domains))
@@ -1062,9 +1077,17 @@ async def main():
                 elif prefix in target_prefix_map:
                     matched_label = target_prefix_map[prefix]
 
-                # 巨大CDN/海外HPビルダーは .jp ドメインのみ許可（非.jp の爆発ノイズを遮断）
                 if is_cdn and not is_jp:
-                    skipped_noise_cdn += 1
+                    tld = domain.split(".")[-1]
+                    if tld in ("com", "net", "jp", "co"):
+                        tier4_cdn_light_targets.append({
+                            "domain": domain,
+                            "ip": resolved_ip,
+                            "label": matched_label if matched_label else "指定外",
+                            "is_matched_ip": bool(matched_label),
+                            "from_prelaunch": False,
+                            "light_mode": True
+                        })
                     continue
 
                 if matched_label:
@@ -1073,7 +1096,8 @@ async def main():
                         "ip": resolved_ip,
                         "label": matched_label,
                         "is_matched_ip": True,
-                        "from_prelaunch": False
+                        "from_prelaunch": False,
+                        "light_mode": False
                     })
                 elif is_jp:
                     tier2_jp_targets.append({
@@ -1081,7 +1105,8 @@ async def main():
                         "ip": resolved_ip,
                         "label": "指定外",
                         "is_matched_ip": False,
-                        "from_prelaunch": False
+                        "from_prelaunch": False,
+                        "light_mode": False
                     })
                 else:
                     tld = domain.split(".")[-1]
@@ -1092,15 +1117,20 @@ async def main():
                         "ip": resolved_ip,
                         "label": "指定外",
                         "is_matched_ip": False,
-                        "from_prelaunch": False
+                        "from_prelaunch": False,
+                        "light_mode": False
                     })
 
+        # 全6ジョブで公開前リストをハッシュ分散して同時再巡回（合計最大900件/回）
         recheck_count = 0
-        if TARGET_OPERATOR == "google" and prelaunch_candidates:
+        if prelaunch_candidates:
             seen_matched = {t["domain"] for t in tier1_matched_targets}
             for pc in prelaunch_candidates:
                 dom = normalize_domain(str(pc.get("domain", "")))
                 if not dom or dom in seen_matched or not is_valid_business_domain(dom):
+                    continue
+                h_val = int(hashlib.md5(dom.encode("utf-8")).hexdigest()[:8], 16)
+                if h_val % 6 != my_bucket:
                     continue
                 pc_ip = str(pc.get("ip", "")).strip()
                 pc_pref = get_ip_prefix(pc_ip)
@@ -1111,20 +1141,26 @@ async def main():
                     "ip": pc_ip,
                     "label": str(pc.get("label", "指定サーバー")).strip(),
                     "is_matched_ip": True,
-                    "from_prelaunch": True
+                    "from_prelaunch": True,
+                    "light_mode": False
                 })
                 seen_matched.add(dom)
                 recheck_count += 1
 
-        unmatched_targets = tier2_jp_targets[:MAX_TIER2_JP_HTML_PER_JOB] + tier3_other_targets[:MAX_TIER3_OTHER_HTML_PER_JOB]
+        secondary_targets = (
+            tier2_jp_targets[:MAX_TIER2_JP_HTML_PER_JOB]
+            + tier3_other_targets[:MAX_TIER3_OTHER_HTML_PER_JOB]
+            + tier4_cdn_light_targets[:MAX_TIER4_CDN_COM_LIGHT_PER_JOB]
+        )
         print(
             f"[{TARGET_OPERATOR}] Tier1(制作会社・実績IP一致): {len(tier1_matched_targets)} 件 (うち公開前再巡回: {recheck_count} 件) / "
             f"Tier2(.jp指定外): {min(len(tier2_jp_targets), MAX_TIER2_JP_HTML_PER_JOB)}/{len(tier2_jp_targets)} 件 / "
             f"Tier3(非JP指定外): {min(len(tier3_other_targets), MAX_TIER3_OTHER_HTML_PER_JOB)}/{len(tier3_other_targets)} 件 / "
-            f"海外CDN・ホスティング除外: {skipped_noise_cdn} 件 / 新規保留: {len(new_pending)} 件"
+            f"Tier4(CDN軽量救済): {min(len(tier4_cdn_light_targets), MAX_TIER4_CDN_COM_LIGHT_PER_JOB)}/{len(tier4_cdn_light_targets)} 件 / "
+            f"新規保留: {len(new_pending)} 件"
         )
 
-        html_sem = asyncio.Semaphore(100)
+        html_sem = asyncio.Semaphore(120)
         valid_matched_sites = []
         valid_unmatched_sites = []
         prelaunch_rows = []
@@ -1141,7 +1177,7 @@ async def main():
             async with html_sem:
                 try:
                     state, info_or_text, page_title, tel_list = await fetch_site_status_and_text(
-                        session, target["domain"], target["is_matched_ip"]
+                        session, target["domain"], target["is_matched_ip"], target.get("light_mode", False)
                     )
                     if state == "ok":
                         item_obj = {**target, "text": info_or_text, "tel_list": tel_list}
@@ -1149,7 +1185,7 @@ async def main():
                             valid_matched_sites.append(item_obj)
                         else:
                             valid_unmatched_sites.append(item_obj)
-                    elif state == "prelaunch":
+                    elif state == "prelaunch" and not target.get("light_mode", False):
                         if target.get("from_prelaunch"):
                             update_prelaunch_list.append({
                                 "domain": target["domain"],
@@ -1175,14 +1211,13 @@ async def main():
                 except Exception:
                     site_error_count += 1
 
-        # Tier 1（制作会社・実績IP一致）を最優先でHTML取得し、続けてTier 2/3を取得
         if tier1_matched_targets:
             await asyncio.gather(*(gather_site(t) for t in tier1_matched_targets))
-        if unmatched_targets and not html_timed_out:
-            await asyncio.gather(*(gather_site(t) for t in unmatched_targets))
+        if secondary_targets and not html_timed_out:
+            await asyncio.gather(*(gather_site(t) for t in secondary_targets))
 
         valid_sites = valid_matched_sites + valid_unmatched_sites
-        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 (Tier1優先: {len(valid_matched_sites)} 件 / Tier2-3指定外: {len(valid_unmatched_sites)} 件) / 公開前検出: {len(prelaunch_rows)} 件 / 例外隔離: {site_error_count} 件")
+        print(f"[{TARGET_OPERATOR}] 本公開HTML有効: {len(valid_sites)} 件 (Tier1優先: {len(valid_matched_sites)} 件 / Tier2-4指定外: {len(valid_unmatched_sites)} 件) / 公開前検出: {len(prelaunch_rows)} 件 / 例外隔離: {site_error_count} 件")
 
         new_rows = []
         unmatched_rows = []
@@ -1263,7 +1298,7 @@ async def main():
 
                 if not phone:
                     drop_stats["no_phone_hold"] += 1
-                    if item["is_matched_ip"]:
+                    if item["is_matched_ip"] or item["domain"].endswith(".jp"):
                         if item.get("from_prelaunch"):
                             update_prelaunch_list.append({
                                 "domain": item["domain"],
@@ -1318,7 +1353,7 @@ async def main():
 
         payload = {
             "log_updates": {} if ai_failed else log_updates,
-            "add_pending": new_pending[:1500],
+            "add_pending": new_pending[:2500],
             "remove_pending": [] if ai_failed else resolved_pending,
             "rows": new_rows,
             "unmatched_rows": unmatched_rows,
