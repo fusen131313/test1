@@ -1,3 +1,21 @@
+# ==============================================================================
+# 【設計仕様・不変条件・修正履歴（変更時は必ずここを参照・追記すること）】
+# 1. 方式（絶対維持）: CTログ監視方式（GitHub Actions 6並列 + GAS Code_gs_fixed_latest.txt 連携）
+#    - 別ルート（実績ページ監視や国税庁API等）へ勝手に切り替えないこと。
+# 2. 目的: 日本のWeb制作会社が納品した「新規・リニューアル中小企業/店舗HP」のBtoBテレアポリスト抽出。
+#    - 除外対象: 自作・個人サイト・既存サイト(2024年以前のブログ/実績あり)・同業他社・自治体/学校/公的機関。
+# 3. 技術制約:
+#    - GASロック競合回避: OPERATOR_START_OFFSET (20秒間隔), add_pending上限300件(.jp限定), リトライ15回。
+#    - Code.gs 側の関数（triggerGitHubActions等）や保留キューシート構成を壊さない。
+# 4. 修正履歴:
+#    - v1-v2: 6並列化、CDN非.jp遮断、Tier1-4優先度制御、GASロック対策実装。
+#    - v3 (今回): 24時間稼働でも制作会社案件が漏れていた3大原因を修正:
+#      (a) CTログ読み取り高速化（2048件×12並列・打ち切り時間延長）で最新エントリ(tree_size)まで確実に追従。
+#      (b) 「指定外IP」の国内制作案件が捨てられていた穴を修正（国内ビジネスシグナルがあるサイトは
+#          番号未掲載・準備中でも「公開前」追跡およびAI判定へ回す）。
+#      (c) AIプロンプトの誤除外緩和（過去設立年・モダンLP構成・フォームのみ・画像内電話番号を救済）。
+# ==============================================================================
+
 import os
 import sys
 import re
@@ -40,14 +58,15 @@ class SiteAnalysisResult(BaseModel):
     capital: str
     employees: str
 
-# 網羅性最大化チューニング定数（12分セーフティタイマーの枠をフル活用）
-MAX_TOTAL_ENTRIES_PER_JOB = 6000000
-MIN_ENTRIES_PER_LOG = 500000
-INITIAL_LOOKBACK_ENTRIES = 350000
+# CTログ最新位置まで一気に追いつくためのスループット設定
+MAX_TOTAL_ENTRIES_PER_JOB = 12000000
+MIN_ENTRIES_PER_LOG = 1000000
+INITIAL_LOOKBACK_ENTRIES = 500000
+CT_FETCH_TIME_LIMIT_SEC = 340
 DNS_CONCURRENCY = 300
-MAX_TIER2_JP_HTML_PER_JOB = 800
-MAX_TIER3_OTHER_HTML_PER_JOB = 500
-MAX_TIER4_CDN_COM_LIGHT_PER_JOB = 250
+MAX_TIER2_JP_HTML_PER_JOB = 900
+MAX_TIER3_OTHER_HTML_PER_JOB = 600
+MAX_TIER4_CDN_COM_LIGHT_PER_JOB = 300
 GEMINI_BATCH_SIZE = 30
 JOB_SOFT_TIMEOUT_SEC = 690
 MAX_HTML_BYTES = 1500000
@@ -117,7 +136,6 @@ EXCLUDED_PLATFORM_PATTERN = re.compile(
     re.IGNORECASE
 )
 
-# システム系および既存サイトの多言語翻訳用サブドメインを入口で除外
 EXCLUDED_SUBDOMAIN_PREFIX = re.compile(
     r"^(mail|webmail|smtp|pop|pop3|imap|mx|mx1|mx2|ns|ns1|ns2|dns|ftp|sftp|vpn|remote|rdp|"
     r"autodiscover|cpanel|whm|plesk|webdisk|api|cdn|static|assets|img|images|media|status|"
@@ -157,11 +175,10 @@ PRELAUNCH_TEXT_PATTERN = re.compile(
 JP_BUSINESS_SIGNAL_PATTERN = re.compile(
     r"(株式会社|有限会社|合同会社|合資会社|医療法人|社会福祉法人|一般社団法人|一般財団法人|NPO法人|"
     r"弁護士|税理士|司法書士|行政書士|社会保険労務士|クリニック|医院|歯科|整骨院|接骨院|薬局|サロン|美容室|"
-    r"代表取締役|院長|理事長|所長|〒\s*\d{3}[\-ー]?\d{4}|会社概要|法人概要|特定商取引法|"
+    r"代表取締役|院長|理事長|所長|〒\s*\d{3}[\-ー]?\d{4}|会社概要|法人概要|特定商取引法|お問い合わせ|事業内容|アクセス|"
     r"東京都|大阪府|神奈川県|愛知県|埼玉県|千葉県|兵庫県|北海道|福岡県|静岡県|茨城県|広島県|京都府|宮城県|新潟県|長野県|岐阜県|群馬県|栃木県|岡山県|福島県|三重県|熊本県|鹿児島県|沖縄県|滋賀県|山口県|愛媛県|長崎県|奈良県|青森県|岩手県|大分県|石川県|山形県|宮崎県|富山県|秋田県|香川県|和歌山県|佐賀県|山梨県|福井県|徳島県|高知県|島根県|鳥取県)"
 )
 
-# 巨大グローバルCDN・海外HPビルダー（.jpは無条件通過、非.jpは軽量日本語判定を通過した案件のみ救済）
 GLOBAL_CDN_BUILDER_PREFIXES = {
     "162.159.143", "172.66.3", "198.185.159", "103.169.142", "216.198.79",
     "162.159.128", "216.150.1", "172.67.134", "104.21.78", "104.21.21",
@@ -479,16 +496,17 @@ async def fetch_ct_log_dynamic(session: aiohttp.ClientSession, log_key: str, bas
     print(f"[{log_key}] 差分取得: {current_idx} -> {target_end} (最新: {tree_size} / 残りラグ: {tree_size - current_idx})")
 
     extracted = set()
+    # 2048件×12並列で最新エントリまで一気に追いつく
     while current_idx <= target_end:
-        if time.monotonic() - job_start_ts > 260:
+        if time.monotonic() - job_start_ts > CT_FETCH_TIME_LIMIT_SEC:
             break
 
         batch_ranges = []
         temp_idx = current_idx
-        for _ in range(6):
+        for _ in range(12):
             if temp_idx > target_end:
                 break
-            req_end = min(target_end, temp_idx + 1023)
+            req_end = min(target_end, temp_idx + 2047)
             batch_ranges.append((temp_idx, req_end))
             temp_idx = req_end + 1
 
@@ -561,7 +579,6 @@ async def resolve_domains_with_retry_queue(domains: list[str]) -> tuple[dict[str
                 except Exception:
                     pass
 
-            # GASのロックタイムアウトを防ぐため保留キューは国内.jpのみに絞る
             if not resolved and domain.endswith(".jp"):
                 unresolved_candidates.append(domain)
 
@@ -766,7 +783,8 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     status, final_url, html_str, err_reason = await try_fetch_url_sequence(session, domain, headers, req_timeout, read_limit)
 
     if not html_str:
-        if is_matched_ip and (domain.endswith(".jp") or status in (401, 403, 503) or "SSL" in err_reason or "タイムアウト" in err_reason):
+        # IP一致または国内.jpドメインで公開準備中/認証制限/SSL待ちのものは「公開前」へ保存して継続追跡
+        if (is_matched_ip or domain.endswith(".jp")) and (status in (401, 403, 503) or "SSL" in err_reason or "タイムアウト" in err_reason):
             if status != 404 and err_reason:
                 return "prelaunch", err_reason, "", []
         return "skip", "", "", []
@@ -821,7 +839,8 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
     eval_text = f"{meta_summary} {top_text}"
     kana_count = len(re.findall(r"[\u3040-\u309F\u30A0-\u30FF]", eval_text))
 
-    if is_matched_ip:
+    # IP一致または.jpドメインは公開準備中・作成途中ページも「公開前」へ退避して追跡
+    if is_matched_ip or domain.endswith(".jp"):
         if PRELAUNCH_TEXT_PATTERN.search(eval_text):
             return "prelaunch", "公開準備中/初期ページ", page_title, tel_numbers
         if kana_count < 25 and (domain.endswith(".jp") or kana_count > 0):
@@ -890,10 +909,9 @@ async def fetch_site_status_and_text(session: aiohttp.ClientSession, domain: str
             except Exception:
                 pass
 
+    # 指定外IPの.com/.netでも、日本企業シグナルがあれば電話番号未掲載（フォームのみ等）でもAI判定へ通す
     if not is_matched_ip:
-        if not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text):
-            return "skip", "", "", []
-        if not tel_numbers and not domain.endswith(".jp"):
+        if not JP_BUSINESS_SIGNAL_PATTERN.search(combined_text) and not domain.endswith(".jp"):
             return "skip", "", "", []
 
     if tel_numbers:
@@ -915,7 +933,7 @@ async def analyze_batch_with_gemini(site_items: list[dict], today_str: str, cand
   1. **同業他社・競合**：Web制作・ホームページ制作・動画制作・映像制作・MEO対策・SEO対策・SNS運用代行・Web広告代理店・デジタルマーケティング・DX支援・システム/アプリ開発会社
   2. **公的機関・団体・教育機関**：自治体（市区町村・都道府県）・官公庁・商工会・商工会議所・観光協会・青年会議所・財団法人・学校法人・大学・小中高・幼稚園
   3. **テレアポ対象外**：上場大企業・大手フランチャイズチェーン・個人ブログ・ニュースメディア・ポータルサイト・比較ランキングサイト・実店舗のないネット通販専用ECサイト・海外企業サイト・中身が極端に薄い個人趣味ページ
-- 上記1〜3に該当しない**日本国内の一般中小企業・店舗・クリニック・医院・サロン・士業・工務店・不動産・飲食店**については、開業直後やリニューアル直後のLPであっても**取りこぼさず `is_japan_business: true`** にしてください。
+- 上記1〜3に該当しない**日本国内の一般中小企業・店舗・クリニック・医院・サロン・士業・工務店・不動産・飲食店**については、**電話番号が画像化されている・お問い合わせフォームのみで電話番号未掲載・LP（1ページ構成）であっても取りこぼさず `is_japan_business: true`** にしてください。
 
 【各フィールドの判定・抽出基準】
 - id: 入力のサイトID
@@ -1290,29 +1308,29 @@ async def main():
 
                 if not phone:
                     drop_stats["no_phone_hold"] += 1
-                    if item["is_matched_ip"] or item["domain"].endswith(".jp"):
-                        if item.get("from_prelaunch"):
-                            update_prelaunch_list.append({
-                                "domain": item["domain"],
-                                "title": company_name,
-                                "reason": "本公開済・電話番号未掲載"
-                            })
-                        else:
-                            prelaunch_rows.append([
-                                item["domain"],
-                                f"{item['ip']} ({item['label']})",
-                                today_jst,
-                                company_name,
-                                pref,
-                                address,
-                                "",
-                                "公開前",
-                                "本公開済・電話番号未掲載",
-                                "",
-                                "",
-                                False,
-                                False
-                            ])
+                    # 電話番号未掲載（画像内番号・フォームのみ等）の日本企業はすべて「公開前」に保存して追跡
+                    if item.get("from_prelaunch"):
+                        update_prelaunch_list.append({
+                            "domain": item["domain"],
+                            "title": company_name,
+                            "reason": "本公開済・電話番号未掲載"
+                        })
+                    else:
+                        prelaunch_rows.append([
+                            item["domain"],
+                            f"{item['ip']} ({item['label']})",
+                            today_jst,
+                            company_name,
+                            pref,
+                            address,
+                            "",
+                            "公開前",
+                            "本公開済・電話番号未掲載",
+                            "",
+                            "",
+                            False,
+                            False
+                        ])
                     continue
 
                 row_data = [
@@ -1343,7 +1361,6 @@ async def main():
 
         print(f"[{TARGET_OPERATOR}] 判定内訳 -> 即架電通過: {len(new_rows) + len(unmatched_rows)} 件 / 同業・自治体除外: {drop_stats['competitor_or_public']} 件 / AI対象外除外: {drop_stats['ai_false']} 件 / 番号未掲載(公開前退避): {drop_stats['no_phone_hold']} 件")
 
-        # 送信データ量を軽く保ち(add_pending最大300件)、GASロックタイムアウトを確実に回避
         payload = {
             "log_updates": {} if ai_failed else log_updates,
             "add_pending": new_pending[:300],
